@@ -1,11 +1,11 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 4 — consolidated fix (approval + tool availability + skills).
+# Version 5 — consolidated fix (approval + tools + skills + compile fixes).
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
 #   2. In YOUR fork, upload the patch file dylix-ios-fix-all.patch to
 #      the repo ROOT (Add file -> Upload files). This one patch carries
-#      ALL FOUR fixes (it applies against base commit a6c2189 = 1.0.1):
+#      ALL SIX fixes (it applies against base commit a6c2189 = 1.0.1):
 #        Fix A — Approval: plans + proposals + seen persist to plans.json
 #                 (TFAIToolbox.m). Without it every build approval fails
 #                 with "批准范围已变化或并非本地生成".
@@ -25,6 +25,22 @@
 #                 the Xcode project, so the 11 Dylix skills are inside the
 #                 .ipa (previously the source had them but the built app
 #                 did not, so agent_skill_read had nothing to read).
+#        Fix E — Compile fix (pre-existing, NOT caused by fixes A-D):
+#                 DylixObjCToolBackend.swift has 4 places where a
+#                 Task.detached closure calls dylixCResult and the compiler
+#                 infers the result as () instead of the dictionary, so
+#                 jsonString(of:) fails with "cannot convert value of type
+#                 '()' to expected argument type '[AnyHashable : Any]'".
+#                 Each site now has an explicit
+#                 "let result: [AnyHashable: Any]?" annotation so the
+#                 inference works. Without it the build fails at compile
+#                 time even with fixes A-D applied.
+#        Fix F — Compile fix (pre-existing, NOT caused by fixes A-D):
+#                 DylixPersonaListView.swift:108 has one compound
+#                 expression the compiler cannot type-check in reasonable
+#                 time ("unable to type-check this expression in reasonable
+#                 time"). It is split into two simple lets. Without it the
+#                 build fails at compile time even with fixes A-D applied.
 #      If the fixes are already in your fork's source, the apply step
 #      below detects them and skips the patch instead of failing.
 #   3. In YOUR fork, create this file at:
@@ -68,7 +84,7 @@ jobs:
       - name: Check out fork
         uses: actions/checkout@v4
 
-      - name: Apply the consolidated fix (approval + tools + skills)
+      - name: Apply the consolidated fix (approval + tools + skills + compile fixes)
         run: |
           echo "--- Fix A: approval (plans.json persistence) ---"
           if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m; then
@@ -94,11 +110,25 @@ jobs:
           else
             echo "Fix D not present; will apply the patch below."
           fi
+          echo "--- Fix E: Task.detached result type annotation ---"
+          if grep -F -q 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift; then
+            echo "Fix E already present in the source."
+          else
+            echo "Fix E not present; will apply the patch below."
+          fi
+          echo "--- Fix F: PersonaListView type-check split ---"
+          if grep -F -q 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift; then
+            echo "Fix F already present in the source."
+          else
+            echo "Fix F not present; will apply the patch below."
+          fi
           if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m \
              && grep -q fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift \
              && grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift \
-             && grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj; then
-            echo "All four fixes already present. Skipping patch."
+             && grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj \
+             && grep -F -q 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift \
+             && grep -F -q 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift; then
+            echo "All six fixes already present. Skipping patch."
           elif git apply --check dylix-ios-fix-all.patch; then
             git apply dylix-ios-fix-all.patch
             echo "Consolidated patch applied."
@@ -106,11 +136,13 @@ jobs:
             echo "ERROR: patch does not apply and the fixes are not all present. The upstream repo has probably moved past the base commit (a6c2189). Ask for an updated patch."
             exit 1
           fi
-          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1) ---"
+          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1, E=4, F=1) ---"
           echo -n "Fix A savePlansAndProposals: "; grep -c savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m
           echo -n "Fix B fillDynamicAvailability: "; grep -c fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift
           echo -n "Fix C selectedBinaryInputsProvider: "; grep -c selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift
           echo -n "Fix D AgentSkills in pbxproj: "; grep -c "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj
+          echo -n "Fix E result type annotation: "; grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift
+          echo -n "Fix F isEffective split: "; grep -F -c 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift
 
       - name: Show Xcode version
         run: xcodebuild -version
