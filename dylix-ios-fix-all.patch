@@ -1,0 +1,292 @@
+--- a/DylixAI/ObjC/Tools/TFAIToolbox.m
++++ b/DylixAI/ObjC/Tools/TFAIToolbox.m
+@@ -64,7 +64,7 @@
+ @end
+ @implementation TFAIToolbox
+ - (instancetype)initWithRoot:(NSString *)root projectID:(NSString *)projectID sessionID:(NSString *)sessionID {
+- if((self=[super init])){_root=[root copy];_projectID=[projectID copy];_sessionID=[sessionID copy];_privateRoot=TFAIPrivateDirectory(projectID,sessionID);_plans=[NSMutableDictionary new];_proposals=[NSMutableDictionary new];_seen=[NSMutableDictionary new];_approvalContexts=[NSMutableDictionary new];id saved=TFAIReadJSON([_privateRoot stringByAppendingPathComponent:@"ledger.json"]);_ledger=[saved isKindOfClass:NSDictionary.class]?[saved mutableCopy]:[NSMutableDictionary new];_git=[[TMCGitService alloc] initWithRoot:root];}return self;
++ if((self=[super init])){_root=[root copy];_projectID=[projectID copy];_sessionID=[sessionID copy];_privateRoot=TFAIPrivateDirectory(projectID,sessionID);_plans=[NSMutableDictionary new];_proposals=[NSMutableDictionary new];_seen=[NSMutableDictionary new];_approvalContexts=[NSMutableDictionary new];id saved=TFAIReadJSON([_privateRoot stringByAppendingPathComponent:@"ledger.json"]);_ledger=[saved isKindOfClass:NSDictionary.class]?[saved mutableCopy]:[NSMutableDictionary new];id savedPlans=TFAIReadJSON([_privateRoot stringByAppendingPathComponent:@"plans.json"]);if([savedPlans isKindOfClass:NSDictionary.class]){NSDictionary *savedDict=savedPlans[@"plans"];if([savedDict isKindOfClass:NSDictionary.class]){NSTimeInterval now=NSDate.date.timeIntervalSince1970;NSMutableSet *liveIDs=[NSMutableSet new];for(NSString *key in savedDict){NSDictionary *p=savedDict[key];if([p isKindOfClass:NSDictionary.class]&&[p[@"expires"] doubleValue]>=now){_plans[key]=p;NSString *rid=p[@"request"][@"id"];if([rid isKindOfClass:NSString.class])[liveIDs addObject:rid];}}NSDictionary *savedSeen=savedPlans[@"seen"];if([savedSeen isKindOfClass:NSDictionary.class])for(NSString *key in savedSeen)if([liveIDs containsObject:key])_seen[key]=savedSeen[key];NSDictionary *savedProposals=savedPlans[@"proposals"];if([savedProposals isKindOfClass:NSDictionary.class]){NSUInteger cap=100;for(NSString *key in savedProposals){if(_proposals.count>=cap)break;NSDictionary *pr=savedProposals[key];if([pr isKindOfClass:NSDictionary.class])_proposals[key]=pr;}}}}_git=[[TMCGitService alloc] initWithRoot:root];}return self;
+ }
+ + (NSArray<NSDictionary *> *)schemas {
+  static NSArray *list;static dispatch_once_t once;dispatch_once(&once,^{NSDictionary *str=StringType(),*num=NumberType();NSDictionary *edit=@{@"type":@"object",@"properties":@{@"path":str,@"before":str,@"after":str},@"required":@[@"path",@"before",@"after"],@"additionalProperties":@NO};
+@@ -158,7 +158,7 @@
+  TMCGitLease *lease __attribute__((objc_precise_lifetime))=[TMCGitLease acquire];NSString *identifier=copy[@"id"],*hash=TFAIDigest(TFAIJSON(copy,nil));NSDictionary *prior=self.ledger[identifier];if(prior){Complete(completion,nil,TFAIToolError([prior[@"hash"] isEqual:hash]?@"此工具调用已执行或中断，禁止自动重放；请检查现有结果":@"工具调用 ID 已绑定其他参数"));return;}NSString *seen=self.seen[identifier];if(seen&&![seen isEqual:hash]){Complete(completion,nil,TFAIToolError(@"相同工具调用 ID 的参数发生变化"));return;}
+  if([TMCGitLease isBuilding:self.root]&&![copy[@"name"] isEqual:@"cancel_build"]&&![copy[@"name"] isEqual:@"read_diagnostics"]&&![copy[@"name"] isEqual:@"list_artifacts"]){Complete(completion,nil,TFAIToolError(@"构建进行中，请完成后再访问项目文件"));return;}
+  if(self.plans.count>1000||self.ledger.count>1000){Complete(completion,nil,TFAIToolError(@"会话工具数量达到上限，请新建会话"));return;}
+- NSDictionary *plan=[self newPlan:copy error:&error];if(plan){self.plans[plan[@"id"]]=plan;self.seen[identifier]=hash;}Complete(completion,plan,error);
++ NSDictionary *plan=[self newPlan:copy error:&error];if(plan){self.plans[plan[@"id"]]=plan;self.seen[identifier]=hash;[self savePlansAndProposals];}Complete(completion,plan,error);
+  });
+ }
+ // Native directory-review entry only. No new model tool/schema or approval bypass.
+@@ -173,7 +173,7 @@
+    [edits addObject:@{@"path":path,@"before":before,@"after":after,@"hash":TFAIDigest(beforeData),@"exists":@(exists),@"afterExists":@YES,@"line":@1,@"kind":[path isEqual:@"MobileCompiler.json"]?@"configuration":exists?@"source":@"create"}];
+   }
+   if(error||!edits.count){Complete(completion,nil,error?:TFAIToolError(@"目录文件没有需要写回的差异"));return;}
+-  NSString *proposal=NSUUID.UUID.UUIDString;self.proposals[proposal]=@{@"edits":edits};NSDictionary *request=@{@"id":NSUUID.UUID.UUIDString,@"name":@"apply_approved_patch",@"arguments":@{@"proposal_id":proposal}};
++  NSString *proposal=NSUUID.UUID.UUIDString;self.proposals[proposal]=@{@"edits":edits};[self savePlansAndProposals];NSDictionary *request=@{@"id":NSUUID.UUID.UUIDString,@"name":@"apply_approved_patch",@"arguments":@{@"proposal_id":proposal}};
+   [self prepare:request completion:completion];
+  });
+ }
+@@ -182,7 +182,7 @@
+  if(![plan isKindOfClass:NSDictionary.class]||![plan[@"id"] isKindOfClass:NSString.class])return Error(error,@"缺少本地工具预览");NSDictionary *known=self.plans[plan[@"id"]];if(!known||![TFAIJSON(known,nil) isEqual:TFAIJSON(plan,nil)])return Error(error,@"批准范围已变化或并非本地生成，请重新预览");if([plan[@"expires"] doubleValue]<NSDate.date.timeIntervalSince1970)return Error(error,@"预览已过期，请重新生成");return YES;
+ }
+ - (void)selectEdits:(NSArray<NSNumber *> *)indexes plan:(NSDictionary *)plan completion:(TFAIResult)completion {
+- NSDictionary *copy=Immutable(plan);dispatch_async(TMCGitService.queue,^{NSError *error=nil;if(self.cancelled||![self validatePlan:copy error:&error]){Complete(completion,nil,error?:TFAIToolError(@"执行已停止"));return;}NSArray *edits=copy[@"edits"];if(!edits.count||!indexes.count){Complete(completion,nil,TFAIToolError(@"至少选择一项修改"));return;}NSMutableArray *selected=[NSMutableArray new];NSMutableSet *seen=[NSMutableSet new];for(id index in indexes){if(![index isKindOfClass:NSNumber.class]||[index doubleValue]!=[index integerValue]||[index integerValue]<0||[index unsignedIntegerValue]>=edits.count||[seen containsObject:index]){Complete(completion,nil,TFAIToolError(@"修改选择范围有误"));return;}[seen addObject:index];[selected addObject:edits[[index unsignedIntegerValue]]];}NSMutableDictionary *next=[copy mutableCopy];next[@"id"]=NSUUID.UUID.UUIDString;next[@"edits"]=selected;next[@"summary"]=[NSString stringWithFormat:@"应用已选的 %lu 项修改",(unsigned long)selected.count];NSDictionary *frozen=Immutable(next);[self.plans removeObjectForKey:copy[@"id"]];self.plans[frozen[@"id"]]=frozen;Complete(completion,frozen,nil);});
++ NSDictionary *copy=Immutable(plan);dispatch_async(TMCGitService.queue,^{NSError *error=nil;if(self.cancelled||![self validatePlan:copy error:&error]){Complete(completion,nil,error?:TFAIToolError(@"执行已停止"));return;}NSArray *edits=copy[@"edits"];if(!edits.count||!indexes.count){Complete(completion,nil,TFAIToolError(@"至少选择一项修改"));return;}NSMutableArray *selected=[NSMutableArray new];NSMutableSet *seen=[NSMutableSet new];for(id index in indexes){if(![index isKindOfClass:NSNumber.class]||[index doubleValue]!=[index integerValue]||[index integerValue]<0||[index unsignedIntegerValue]>=edits.count||[seen containsObject:index]){Complete(completion,nil,TFAIToolError(@"修改选择范围有误"));return;}[seen addObject:index];[selected addObject:edits[[index unsignedIntegerValue]]];}NSMutableDictionary *next=[copy mutableCopy];next[@"id"]=NSUUID.UUID.UUIDString;next[@"edits"]=selected;next[@"summary"]=[NSString stringWithFormat:@"应用已选的 %lu 项修改",(unsigned long)selected.count];NSDictionary *frozen=Immutable(next);[self.plans removeObjectForKey:copy[@"id"]];self.plans[frozen[@"id"]]=frozen;[self savePlansAndProposals];Complete(completion,frozen,nil);});
+ }
+ - (BOOL)validateEdits:(NSArray *)edits error:(NSError **)error {
+  if(!edits.count)return Error(error,@"没有待应用修改");for(NSDictionary *edit in edits){NSString *full=TFAISafePath(self.root,edit[@"path"],NO,error);if(!full)return NO;NSData *current=[NSData dataWithContentsOfFile:full];if(![TFAIDigest(current) isEqual:edit[@"hash"]])return Error(error,[@"预览后文件已变化，请重新读取：" stringByAppendingString:edit[@"path"]]);BOOL dir=NO;if(![NSFileManager.defaultManager fileExistsAtPath:full.stringByDeletingLastPathComponent isDirectory:&dir]||!dir)return Error(error,@"目标父目录已变化");}return YES;
+@@ -214,23 +214,41 @@
+  Error(error,@"读取工具尚未接入");return nil;
+ }
+ - (BOOL)saveLedger:(NSError **)error{return TFAIWriteJSON(self.ledger,[self.privateRoot stringByAppendingPathComponent:@"ledger.json"],error);}
++// Plans are the approval record: prepare stores one, execute validates it.
++// Proposals are the patch record: propose_patch stores one, and a later
++// apply_approved_patch reads it back by proposal_id.
++// The ObjC project chat keeps one toolbox per session, but the Swift
++// main-chat backend (DylixObjCToolBackend.executeToolbox) creates a fresh
++// toolbox for every tool call, so in-memory-only plans and proposals can
++// never be found again and every approval fails with
++// "批准范围已变化或并非本地生成".
++// Persist plans, proposals (and the call-id guard) next to the ledger, in
++// the same 0600 private directory, so any new toolbox for this session
++// finds them. Approval semantics are unchanged: the stored plan must still
++// match byte-for-byte (sorted-key JSON), still expires after 600s, and is
++// still removed after execution; a stored proposal is still only applied
++// after validateEdits re-checks the file hashes. Best-effort: a failed
++// write only loses cross-instance recovery; the in-memory state keeps
++// working for this toolbox instance. Expired plans are pruned on load
++// (see init); proposals are capped at 100 on load and on write.
++- (void)savePlansAndProposals{NSDictionary *props=self.proposals;if(props.count>100){NSMutableDictionary *capped=[NSMutableDictionary new];NSUInteger n=0;for(NSString *key in props){if(n>=100)break;capped[key]=props[key];n++;}props=capped;}TFAIWriteJSON(@{@"plans":self.plans,@"seen":self.seen,@"proposals":props},[self.privateRoot stringByAppendingPathComponent:@"plans.json"],nil);}
+ - (void)audit:(NSDictionary *)plan status:(NSString *)status {
+  NSString *path=[self.privateRoot stringByAppendingPathComponent:@"audit.json"];id old=TFAIReadJSON(path);NSMutableArray *rows=[old isKindOfClass:NSArray.class]?[old mutableCopy]:[NSMutableArray new];[rows addObject:@{@"time":@(NSDate.date.timeIntervalSince1970),@"tool":plan[@"request"][@"name"]?:@"undo",@"callIDHash":TFAIDigest([plan[@"request"][@"id"] dataUsingEncoding:NSUTF8StringEncoding]),@"result":status,@"approval":self.approvalContexts[plan[@"id"]?:@""]?:([plan[@"approval"] boolValue]?@"explicit-preview":@"read-only"),@"fileCount":@([plan[@"edits"] count])}];if(rows.count>200)[rows removeObjectsInRange:NSMakeRange(0,rows.count-200)];TFAIWriteJSON(rows,path,nil);
+ }
+ - (void)finishPlan:(NSDictionary *)plan result:(NSDictionary *)result error:(NSError *)error completion:(TFAIResult)completion {
+- NSString *identifier=plan[@"request"][@"id"];if([plan[@"approval"] boolValue]){NSMutableDictionary *entry=[self.ledger[identifier] mutableCopy]?:[NSMutableDictionary new];entry[@"state"]=error?@"failed-or-interrupted":@"completed";entry[@"finished"]=@(NSDate.date.timeIntervalSince1970);self.ledger[identifier]=entry;[self saveLedger:nil];}else self.ledger[identifier]=@{@"hash":TFAIDigest(TFAIJSON(plan[@"request"],nil)),@"state":error?@"failed":@"completed"};[self audit:plan status:error?@"failed-or-interrupted":@"completed"];[self.plans removeObjectForKey:plan[@"id"]];[self.approvalContexts removeObjectForKey:plan[@"id"]];Complete(completion,result,error);
++ NSString *identifier=plan[@"request"][@"id"];if([plan[@"approval"] boolValue]){NSMutableDictionary *entry=[self.ledger[identifier] mutableCopy]?:[NSMutableDictionary new];entry[@"state"]=error?@"failed-or-interrupted":@"completed";entry[@"finished"]=@(NSDate.date.timeIntervalSince1970);self.ledger[identifier]=entry;[self saveLedger:nil];}else self.ledger[identifier]=@{@"hash":TFAIDigest(TFAIJSON(plan[@"request"],nil)),@"state":error?@"failed":@"completed"};[self audit:plan status:error?@"failed-or-interrupted":@"completed"];[self.plans removeObjectForKey:plan[@"id"]];[self savePlansAndProposals];[self.approvalContexts removeObjectForKey:plan[@"id"]];Complete(completion,result,error);
+ }
+ - (void)setApprovalContext:(NSString *)context{self.pendingApprovalContext=[@[@"project-full",@"session-build",@"explicit-preview",@"read-only"] containsObject:context]?context:@"explicit-preview";}
+ - (void)execute:(NSDictionary *)plan approved:(BOOL)approved completion:(TFAIResult)completion {
+  NSDictionary *copy=Immutable(plan);NSString *context=self.pendingApprovalContext;self.pendingApprovalContext=nil;dispatch_async(TMCGitService.queue,^{if(copy[@"id"]&&context)self.approvalContexts[copy[@"id"]]=context;NSError *error=nil;if(self.cancelled||![self validatePlan:copy error:&error]){Complete(completion,nil,error?:TFAIToolError(@"会话已停止"));return;}
+- NSString *name=copy[@"request"][@"name"],*identifier=copy[@"request"][@"id"];NSDictionary *args=copy[@"request"][@"arguments"];BOOL write=[copy[@"approval"] boolValue];if(write&&!approved){[self.plans removeObjectForKey:copy[@"id"]];[self audit:copy status:@"denied"];Complete(completion,nil,TFAIToolError(@"用户未批准，未执行任何修改"));return;}if(self.ledger[identifier]){Complete(completion,nil,TFAIToolError(@"此调用已执行或中断，禁止重复执行"));return;}
++ NSString *name=copy[@"request"][@"name"],*identifier=copy[@"request"][@"id"];NSDictionary *args=copy[@"request"][@"arguments"];BOOL write=[copy[@"approval"] boolValue];if(write&&!approved){[self.plans removeObjectForKey:copy[@"id"]];[self savePlansAndProposals];[self audit:copy status:@"denied"];Complete(completion,nil,TFAIToolError(@"用户未批准，未执行任何修改"));return;}if(self.ledger[identifier]){Complete(completion,nil,TFAIToolError(@"此调用已执行或中断，禁止重复执行"));return;}
+  TMCGitLease *lease __attribute__((objc_precise_lifetime))=[TMCGitLease acquire];if([TMCGitLease isBuilding:self.root]&&![name isEqual:@"cancel_build"]&&![name isEqual:@"read_diagnostics"]&&![name isEqual:@"list_artifacts"]){Complete(completion,nil,TFAIToolError(@"构建进行中，项目操作暂时暂停"));return;}
+  if(copy[@"edits"]&&[name isEqual:@"apply_approved_patch"]&&![self validateEdits:copy[@"edits"] error:&error]){Complete(completion,nil,error);return;}
+  if(copy[@"gitState"]){NSDictionary *status=[self.git status:&error];if(!status||![[self gitFingerprint:status] isEqual:copy[@"gitState"]]){Complete(completion,nil,error?:TFAIToolError(@"仓库、分支、暂存区或源码在批准前发生变化，请重新预览"));return;}}
+  if(write){self.ledger[identifier]=@{@"hash":TFAIDigest(TFAIJSON(copy[@"request"],nil)),@"state":@"started",@"time":@(NSDate.date.timeIntervalSince1970)};if(![self saveLedger:&error]){[self.ledger removeObjectForKey:identifier];Complete(completion,nil,error);return;}}
+  if([@[@"list_builds",@"clean_builds",@"build_project",@"cancel_build",@"read_diagnostics",@"list_artifacts"] containsObject:name]){void (^bridge)(NSString *,NSDictionary *,TFAIResult)=self.bridge;if(!bridge){[self finishPlan:copy result:nil error:TFAIToolError(@"当前页面未接入构建服务") completion:completion];return;}lease=nil;dispatch_async(dispatch_get_main_queue(),^{if(self.cancelled){dispatch_async(TMCGitService.queue,^{[self finishPlan:copy result:nil error:TFAIToolError(@"会话已停止") completion:completion];});return;}bridge(name,[name isEqual:@"build_project"]?@{@"_dylixBuildSession":self.sessionID?:@""}:args,^(NSDictionary *result,NSError *failure){dispatch_async(TMCGitService.queue,^{[self finishPlan:copy result:result error:failure completion:completion];});});});return;}
+  NSDictionary *result=nil;
+- if([name isEqual:@"propose_patch"]||[name isEqual:@"propose_config_change"]||[name isEqual:@"propose_build_settings"]){NSString *proposalID=NSUUID.UUID.UUIDString;self.proposals[proposalID]=copy;NSMutableArray *summaries=[NSMutableArray new];for(NSDictionary *edit in copy[@"edits"]){[summaries addObject:@{@"path":edit[@"path"]?:@"",@"kind":edit[@"kind"]?:@"source",@"line":edit[@"line"]?:@1,@"before_bytes":@([edit[@"before"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),@"after_bytes":@([edit[@"after"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),@"hash":edit[@"hash"]?:@""}];}result=@{@"proposal_id":proposalID,@"edits":summaries,@"edit_count":@(summaries.count),@"previewStoredLocally":@YES,@"message":@"提案已生成，完整差异保存在本机，尚未修改文件。请求 apply_approved_patch 后显示完整预览并由用户批准"};}
++ if([name isEqual:@"propose_patch"]||[name isEqual:@"propose_config_change"]||[name isEqual:@"propose_build_settings"]){NSString *proposalID=NSUUID.UUID.UUIDString;self.proposals[proposalID]=copy;[self savePlansAndProposals];NSMutableArray *summaries=[NSMutableArray new];for(NSDictionary *edit in copy[@"edits"]){[summaries addObject:@{@"path":edit[@"path"]?:@"",@"kind":edit[@"kind"]?:@"source",@"line":edit[@"line"]?:@1,@"before_bytes":@([edit[@"before"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),@"after_bytes":@([edit[@"after"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),@"hash":edit[@"hash"]?:@""}];}result=@{@"proposal_id":proposalID,@"edits":summaries,@"edit_count":@(summaries.count),@"previewStoredLocally":@YES,@"message":@"提案已生成，完整差异保存在本机，尚未修改文件。请求 apply_approved_patch 后显示完整预览并由用户批准"};}
+  else if([@[@"apply_approved_patch",@"create_file",@"request_delete"] containsObject:name])result=[self applyEdits:copy[@"edits"] error:&error];
+  else if([name isEqual:@"create_directory"]){NSString *full=TFAISafePath(self.root,args[@"path"],YES,&error);if(full&&![NSFileManager.defaultManager fileExistsAtPath:full]&&[NSFileManager.defaultManager createDirectoryAtPath:full withIntermediateDirectories:YES attributes:nil error:&error])result=@{@"path":args[@"path"],@"created":@YES};else if(!error)Error(&error,@"目录目标在批准后发生变化");}
+  else if([name isEqual:@"git_stage"]){BOOL valid=YES;for(NSString *path in args[@"paths"])if(!TFAISafePath(self.root,path,NO,&error)){valid=NO;break;}if(valid&&[self.git stage:args[@"paths"] remove:[args[@"unstage"] boolValue] error:&error])result=@{@"paths":args[@"paths"],@"unstaged":@([args[@"unstage"] boolValue]),@"status":@"completed"};}
+--- a/Agent/Dylix/DylixToolDefinitions.swift
++++ b/Agent/Dylix/DylixToolDefinitions.swift
+@@ -1319,14 +1319,75 @@
+             context.hasProject = binding.hasProject
+             context.isGeneralProject = !binding.hasProject
+             context.hasSession = true
++            // [fix] factory 未装上时也补齐动态状态（与 installFactory 同一路）。
++            fillDynamicAvailability(into: &context, root: binding.projectRoot,
++                                    sessionID: sessionID,
++                                    references: binding.attachmentReferencesProvider?())
+         } else {
+             context = DylixToolContext()
++            // [fix] 无绑定时也补齐与安装有关的动态状态（工具包、builtin 技能），
++            // 否则一般会话里 sandbox_reverse / agent_skill_read 永远不出现。
++            fillDynamicAvailability(into: &context, root: "", sessionID: sessionID, references: nil)
+         }
+         context.imageCapable = imageCapable
+         context.loadedToolNames = loadedToolNames
+         return context
+     }
+ 
++    /// [fix] 把 ObjC 运行时当作唯一事实来源，补齐主对话 context 里
++    /// 从未被填过的动态状态。未修之前，installFactory / current() 只填
++    /// hasProject / hasSession / attachmentCount / attachmentIDs，其余
++    /// 一律留默认值（false / 空），所以 sandbox_reverse /
++    /// sandbox_install_tools / binary_inspect / classdump_* /
++    /// agent_skill_read / flex_* 在主对话里永远不出现——不管工具装没装、
++    /// 附件带没带。这不是懒加载的问题，是状态根本没接线。
++    /// 做法与 ObjC 侧 AIRuntime.toolContext 同一来源，不凭空构造：
++    ///   - 工具包是否装好：直接读 TFAIISHRuntime（与 ObjC
++    ///     candidateSchemas 同一判断）。
++    ///   - 附件派生的 ID（binaryIDs / ipaIDs / headerIDs / skillIDs /
++    ///     attachmentIDs）：调 TFAIToolContext()——ObjC 侧算 toolContext
++    ///     用的同一个 C 函数，它会对附件清单做文件系统校验（staged
++    ///     文件必须真实存在），未 stage 的附件不会凭空变成 ID。
++    ///   - FLEX 现场/实时/触摸：直接读 DXFlexBridge（与 ObjC
++    ///     toolContext 同一来源）。
++    /// 全部是只读查询，没有写操作；每轮 schema 计算时调用一次，与
++    /// ObjC 侧每次取 toolContext 的开销相同。
++    private static func fillDynamicAvailability(into context: inout DylixToolContext,
++                                                root: String,
++                                                sessionID: String,
++                                                references: [String: [String: Any]]?) {
++        // 工具包是否已装好：与会话无关的安装事实，直接读 ObjC 运行时。
++        context.reverseToolsAvailable = TFAIISHRuntime.reverseToolsAvailable()
++        context.developerToolsAvailable = TFAIISHRuntime.developerToolsAvailable()
++        // FLEX：与会话绑定的现场状态，直接读 DXFlexBridge。
++        let flex = DXFlexBridge.shared()
++        context.flexContextAvailable = flex.hasContext(forSession: sessionID)
++        context.flexLiveAvailable = flex.hasLiveAgent(forSession: sessionID)
++        if let snapshot: NSDictionary = flex.context(forSession: sessionID),
++           let snapshotDict = snapshot as? [String: Any],
++           let caps = snapshotDict["capabilities"] as? [String: Any] {
++            context.flexTouchAvailable = (caps["touchGestures"] as? Bool) ?? false
++        }
++        // 附件派生的 ID：与 ObjC 侧同一函数、同一校验。references 为空
++        // 时传空字典，仍能算出 builtin 技能（skillIDs 不依赖附件）。
++        // bridge / approval / readOnly 三个参数只影响返回字典里我们
++        // 不读的 hasBridge / hasApproval / readOnly 三个键，不影响 ID。
++        let refs = (references ?? [:]) as NSDictionary
++        let objcDict: NSDictionary? = TFAIToolContext(root, sessionID, refs, false, false, false)
++        guard let objc = objcDict as? [String: Any] else { return }
++        if let ids = objc["binaryIDs"] as? [String] { context.binaryIDs = ids }
++        if let ids = objc["ipaIDs"] as? [String] { context.ipaIDs = ids }
++        if let ids = objc["headerIDs"] as? [String] { context.headerIDs = ids }
++        if let ids = objc["skillIDs"] as? [String] {
++            context.skillIDs = ids
++            context.skillsAvailable = !ids.isEmpty
++        }
++        if let ids = objc["attachmentIDs"] as? [String] {
++            context.attachmentIDs = ids
++            context.attachmentCount = ids.count
++        }
++    }
++
+     /// [merge-v2 stage2b] 应用层在启动时调一次（AppDelegate
+     /// didFinishLaunching），把 factory 接上。此前 factory 从未被赋值，
+     /// current() 只能走 binding 回退分支；接上后 context 统一从会话的
+@@ -1334,21 +1395,25 @@
+     /// projectID（与 ObjC 侧会话记录的 projectRoot / associatedProjectID
+     /// 同一套语义），附件数量/ID 取 binding 的 attachmentReferencesProvider
+     /// （由 A1 运行时在绑定时填入；未填时为 0/空，与回退分支一致）。
+-    /// FLEX 可用性、grants、模块开关等动态状态仍按 DylixToolContext
+-    /// 默认值——它们的真值在 ObjC 运行时（TFAIChat 的 toolContext）里，
+-    /// 等 A1 三整块落地后由 binding 的 provider 补齐，不在此凭空构造。
++    /// [fix] 动态状态不再留默认值：见 fillDynamicAvailability。
+     static func installFactory() {
+         factory = { sessionID in
+             var context = DylixToolContext()
++            var root = ""
++            var references: [String: [String: Any]]? = nil
+             if let binding = DylixSessionBindingStore.binding(for: sessionID) {
+                 context.hasProject = binding.hasProject
+                 context.isGeneralProject = !binding.hasProject
+                 context.hasSession = true
+-                if let references = binding.attachmentReferencesProvider?() {
++                root = binding.projectRoot
++                references = binding.attachmentReferencesProvider?()
++                if let references {
+                     context.attachmentCount = references.count
+                     context.attachmentIDs = Array(references.keys)
+                 }
+             }
++            // [fix] 补齐动态状态（工具包、附件派生 ID、技能、FLEX）。
++            fillDynamicAvailability(into: &context, root: root, sessionID: sessionID, references: references)
+             return context
+         }
+     }
+--- a/Agent/Dylix/DylixSessionBinding.swift
++++ b/Agent/Dylix/DylixSessionBinding.swift
+@@ -36,11 +36,41 @@
+     var hasProject: Bool { !projectRoot.isEmpty }
+ 
+     /// 按绑定造一个后端实例（注入 projectBridge / 附件清单 / 授权来源）。
+-    func makeBackend() -> DylixObjCToolBackend {
++    /// [fix] 同时注入「已选输入」的三个 provider：否则 binary_inspect /
++    /// sandbox_reverse / classdump_export / classdump_headers 在执行时
++    /// 一律报「请先附加」——后端里这三个 provider 默认就是空（见
++    /// DylixObjCToolBackend.selectedBinaryInputsProvider 等），而
++    /// makeBackend 原本根本没设它们。
++    /// 值的来源与 ObjC 侧 AIRuntime.selectedBinaryInputs /
++    /// selectedClassDumpInputs / selectedClassDumpJobs 同一函数：
++    /// TFAIToolContext() 对附件清单的校验结果（staged 文件必须真实存在）。
++    /// sessionID 用来让 TFAIToolContext 查到该会话的状态；缺省为空字
++    /// 符串时仍能算出 ID，保持旧调用点可编译。
++    func makeBackend(sessionID: String = "") -> DylixObjCToolBackend {
+         let backend = DylixObjCToolBackend()
+         backend.projectBridge = projectBridge
+         backend.attachmentReferencesProvider = attachmentReferencesProvider
+         backend.policyProvider = policyProvider
++        // 下面三个闭包在工具执行时才求值（附件可能在会话进行中才被 stage），
++        // 每次调用都重新读一次附件清单与文件系统，与 ObjC 侧每次取
++        // toolContext 的行为一致。只捕获 root / sessionID / 附件清单闭包，
++        // 不捕获 binding 本身，不形成保留环。
++        let root = projectRoot
++        let refsProvider = attachmentReferencesProvider
++        let toolContextIDs: () -> [String: Any] = {
++            let refs = (refsProvider?() ?? [:]) as NSDictionary
++            let objcDict: NSDictionary? = TFAIToolContext(root, sessionID, refs, false, false, false)
++            return (objcDict as? [String: Any]) ?? [:]
++        }
++        backend.selectedBinaryInputsProvider = {
++            Set(toolContextIDs()["binaryIDs"] as? [String] ?? [])
++        }
++        backend.selectedClassDumpInputsProvider = {
++            Set(toolContextIDs()["ipaIDs"] as? [String] ?? [])
++        }
++        backend.selectedClassDumpJobsProvider = {
++            Set(toolContextIDs()["headerIDs"] as? [String] ?? [])
++        }
+         return backend
+     }
+ 
+--- a/Agent/Chat/AIChatViewModel+ConcurrentTools.swift
++++ b/Agent/Chat/AIChatViewModel+ConcurrentTools.swift
+@@ -1347,7 +1347,7 @@
+         let state = DylixToolRouterStateStore.shared.state(for: sid)
+         let binding = DylixSessionBindingStore.binding(for: sessionId)
+         await MainActor.run { binding?.rebindRuntime(sessionID: sid) }
+-        let backend = binding?.makeBackend() ?? DylixObjCToolBackend()
++        let backend = binding?.makeBackend(sessionID: sid) ?? DylixObjCToolBackend()
+         let context = DylixToolCallContext(
+             projectRoot: binding?.projectRoot ?? "",
+             projectID: binding?.projectID ?? "general",
+--- a/Agent/Dylix/DylixDefaultSubtaskExecutor.swift
++++ b/Agent/Dylix/DylixDefaultSubtaskExecutor.swift
+@@ -64,7 +64,7 @@
+     init(backendProvider: ((String) -> DylixObjCToolBackend?)? = nil,
+          parentViewModelProvider: (() -> AIChatViewModel?)? = nil) {
+         self.backendProvider = backendProvider ?? { parentSessionID in
+-            DylixSessionBindingStore.binding(for: parentSessionID)?.makeBackend()
++            DylixSessionBindingStore.binding(for: parentSessionID)?.makeBackend(sessionID: parentSessionID)
+         }
+         self.parentViewModelProvider = parentViewModelProvider
+     }
+--- a/Dylix.xcodeproj/project.pbxproj
++++ b/Dylix.xcodeproj/project.pbxproj
+@@ -15,6 +15,7 @@
+ 		F4A340000000000000000022 /* VendorFrameworks in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000012 /* VendorFrameworks */; };
+ 		F4A340000000000000000021 /* Include in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000011 /* Include */; };
+ 		F4A340000000000000000020 /* ClangInclude in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000010 /* ClangInclude */; };
++		F4A340000000000000000033 /* AgentSkills in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000032 /* AgentSkills */; };
+ 		E5D1B0000000000000000001 /* SDK.zip in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000001 /* SDK.zip */; };
+ 		E5D1B0000000000000000002 /* SDKResource.plist in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000002 /* SDKResource.plist */; };
+ 		E5D1B0000000000000000003 /* SDK26Resource.plist in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000003 /* SDK26Resource.plist */; };
+@@ -919,6 +920,7 @@
+ 		F4A340000000000000000012 /* VendorFrameworks */ = {isa = PBXFileReference; lastKnownFileType = folder; name = VendorFrameworks; path = DylixResources/VendorFrameworks; sourceTree = SOURCE_ROOT; };
+ 		F4A340000000000000000011 /* Include */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Include; path = DylixResources/Include; sourceTree = SOURCE_ROOT; };
+ 		F4A340000000000000000010 /* ClangInclude */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ClangInclude; path = DylixResources/ClangInclude; sourceTree = SOURCE_ROOT; };
++		F4A340000000000000000032 /* AgentSkills */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentSkills; path = DylixResources/AgentSkills; sourceTree = SOURCE_ROOT; };
+ 		0ED149397BEA7E0408C92688 /* GroupVoiceModelsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GroupVoiceModelsView.swift; sourceTree = "<group>"; };
+ 		0F5379380323FA8C6477708C /* GroupSlotPicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GroupSlotPicker.swift; sourceTree = "<group>"; };
+ 		16FF3462D09402F14B610CD6 /* VoiceWaveformView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoiceWaveformView.swift; sourceTree = "<group>"; };
+@@ -2307,6 +2309,7 @@
+ 				F4A340000000000000000012 /* VendorFrameworks */,
+ 				F4A340000000000000000011 /* Include */,
+ 				F4A340000000000000000010 /* ClangInclude */,
++				F4A340000000000000000032 /* AgentSkills */,
+ 			);
+ 			name = Dylix;
+ 			sourceTree = "<group>";
+@@ -4136,6 +4139,7 @@
+ 				F4A340000000000000000022 /* VendorFrameworks in Resources */,
+ 				F4A340000000000000000021 /* Include in Resources */,
+ 				F4A340000000000000000020 /* ClangInclude in Resources */,
++				F4A340000000000000000033 /* AgentSkills in Resources */,
+ 			);
+ 			runOnlyForDeploymentPostprocessing = 0;
+ 		};
