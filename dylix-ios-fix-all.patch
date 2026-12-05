@@ -1,5 +1,269 @@
---- a/DylixAI/ObjC/Tools/TFAIToolbox.m
-+++ b/DylixAI/ObjC/Tools/TFAIToolbox.m
+diff -ruN a/Agent/Chat/AIChatViewModel+ConcurrentTools.swift b/Agent/Chat/AIChatViewModel+ConcurrentTools.swift
+--- a/Agent/Chat/AIChatViewModel+ConcurrentTools.swift	2026-12-05 23:41:55.220493807 +0800
++++ b/Agent/Chat/AIChatViewModel+ConcurrentTools.swift	2026-12-05 23:41:55.222201548 +0800
+@@ -1347,7 +1347,7 @@
+         let state = DylixToolRouterStateStore.shared.state(for: sid)
+         let binding = DylixSessionBindingStore.binding(for: sessionId)
+         await MainActor.run { binding?.rebindRuntime(sessionID: sid) }
+-        let backend = binding?.makeBackend() ?? DylixObjCToolBackend()
++        let backend = binding?.makeBackend(sessionID: sid) ?? DylixObjCToolBackend()
+         let context = DylixToolCallContext(
+             projectRoot: binding?.projectRoot ?? "",
+             projectID: binding?.projectID ?? "general",
+diff -ruN a/Agent/Dylix/DylixDefaultSubtaskExecutor.swift b/Agent/Dylix/DylixDefaultSubtaskExecutor.swift
+--- a/Agent/Dylix/DylixDefaultSubtaskExecutor.swift	2026-12-05 23:41:55.227762606 +0800
++++ b/Agent/Dylix/DylixDefaultSubtaskExecutor.swift	2026-12-05 23:41:55.229503937 +0800
+@@ -64,7 +64,7 @@
+     init(backendProvider: ((String) -> DylixObjCToolBackend?)? = nil,
+          parentViewModelProvider: (() -> AIChatViewModel?)? = nil) {
+         self.backendProvider = backendProvider ?? { parentSessionID in
+-            DylixSessionBindingStore.binding(for: parentSessionID)?.makeBackend()
++            DylixSessionBindingStore.binding(for: parentSessionID)?.makeBackend(sessionID: parentSessionID)
+         }
+         self.parentViewModelProvider = parentViewModelProvider
+     }
+diff -ruN a/Agent/Dylix/DylixObjCToolBackend.swift b/Agent/Dylix/DylixObjCToolBackend.swift
+--- a/Agent/Dylix/DylixObjCToolBackend.swift	2026-12-06 00:25:05.856520118 +0800
++++ b/Agent/Dylix/DylixObjCToolBackend.swift	2026-12-06 00:25:05.869227804 +0800
+@@ -430,7 +430,10 @@
+                 NSLocalizedDescriptionKey: "此二进制尚未附加到当前会话",
+             ])
+         }
+-        let result = try await Task.detached(priority: .userInitiated) {
++        // Task.detached 闭包的返回类型推断不出 dylixCResult 的字典：
++        // 不写明类型时编译器把 result 推成 ()，导致 jsonString 报错。
++        // 显式标注 [AnyHashable: Any]? 才能让推断走通（下面三处同理）。
++        let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) {
+             try dylixCResult { TFAIBinaryExecute(binary, arguments, $0) }
+         }.value
+         return try jsonString(of: result)
+@@ -450,7 +453,7 @@
+                 ])
+             }
+             let progress = Progress(totalUnitCount: 100)
+-            let result = try await Task.detached(priority: .userInitiated) {
++            let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) {
+                 // TFAIClassDumpExecute(inputID, cancel, progress, &error)
+                 // 是 C 函数：NSError ** 保留显式出参，不导入为 throws；
+                 // progress block 为 (Double, String?)。
+@@ -468,7 +471,7 @@
+                 NSLocalizedDescriptionKey: "此头文件目录尚未由用户附加到当前会话",
+             ])
+         }
+-        let result = try await Task.detached(priority: .userInitiated) {
++        let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) {
+             try dylixCResult { TFAIClassDumpRead(job, arguments, $0) }
+         }.value
+         return try jsonString(of: result)
+@@ -568,7 +571,7 @@
+     func executeAttachment(arguments: [String: Any]) async throws -> String {
+         let references = TFAIToolValidReferences(
+             attachmentReferencesProvider?() ?? [:])
+-        let result = try await Task.detached(priority: .userInitiated) {
++        let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) {
+             try dylixCResult { TFAIReadAttachmentReferences(references ?? [:], arguments, $0) }
+         }.value
+         return try jsonString(of: result)
+diff -ruN a/Agent/Dylix/DylixSessionBinding.swift b/Agent/Dylix/DylixSessionBinding.swift
+--- a/Agent/Dylix/DylixSessionBinding.swift	2026-12-05 23:41:55.213028654 +0800
++++ b/Agent/Dylix/DylixSessionBinding.swift	2026-12-06 00:25:05.865341102 +0800
+@@ -36,11 +36,45 @@
+     var hasProject: Bool { !projectRoot.isEmpty }
+ 
+     /// 按绑定造一个后端实例（注入 projectBridge / 附件清单 / 授权来源）。
+-    func makeBackend() -> DylixObjCToolBackend {
++    /// [fix] 同时注入「已选输入」的三个 provider：否则 binary_inspect /
++    /// sandbox_reverse / classdump_export / classdump_headers 在执行时
++    /// 一律报「请先附加」——后端里这三个 provider 默认就是空（见
++    /// DylixObjCToolBackend.selectedBinaryInputsProvider 等），而
++    /// makeBackend 原本根本没设它们。
++    /// 值的来源与 ObjC 侧 AIRuntime.selectedBinaryInputs /
++    /// selectedClassDumpInputs / selectedClassDumpJobs 同一函数：
++    /// TFAIToolContext() 对附件清单的校验结果（staged 文件必须真实存在）。
++    /// sessionID 用来让 TFAIToolContext 查到该会话的状态；缺省为空字
++    /// 符串时仍能算出 ID，保持旧调用点可编译。
++    func makeBackend(sessionID: String = "") -> DylixObjCToolBackend {
+         let backend = DylixObjCToolBackend()
+         backend.projectBridge = projectBridge
+         backend.attachmentReferencesProvider = attachmentReferencesProvider
+         backend.policyProvider = policyProvider
++        // 下面三个闭包在工具执行时才求值（附件可能在会话进行中才被 stage），
++        // 每次调用都重新读一次附件清单与文件系统，与 ObjC 侧每次取
++        // toolContext 的行为一致。只捕获 root / sessionID / 附件清单闭包，
++        // 不捕获 binding 本身，不形成保留环。
++        let root = projectRoot
++        let refsProvider = attachmentReferencesProvider
++        let toolContextIDs: () -> [String: Any] = {
++            // TFAIToolContext 的 NSDictionary * 在 Swift 里桥接成
++            // [AnyHashable: Any]（见 DylixObjCToolBackend.swift 的注释：
++            // 无注解的 NSDictionary * 一律按 [AnyHashable: Any] 桥接，
++            // 不要写 as NSDictionary / NSDictionary?）。
++            let refs = (refsProvider?() ?? [:]) as [AnyHashable: Any]
++            guard let objcDict = TFAIToolContext(root, sessionID, refs, false, false, false) else { return [:] }
++            return (objcDict as? [String: Any]) ?? [:]
++        }
++        backend.selectedBinaryInputsProvider = {
++            Set(toolContextIDs()["binaryIDs"] as? [String] ?? [])
++        }
++        backend.selectedClassDumpInputsProvider = {
++            Set(toolContextIDs()["ipaIDs"] as? [String] ?? [])
++        }
++        backend.selectedClassDumpJobsProvider = {
++            Set(toolContextIDs()["headerIDs"] as? [String] ?? [])
++        }
+         return backend
+     }
+ 
+diff -ruN a/Agent/Dylix/DylixToolDefinitions.swift b/Agent/Dylix/DylixToolDefinitions.swift
+--- a/Agent/Dylix/DylixToolDefinitions.swift	2026-12-05 23:41:55.204644948 +0800
++++ b/Agent/Dylix/DylixToolDefinitions.swift	2026-12-06 00:25:05.867489290 +0800
+@@ -1319,14 +1319,78 @@
+             context.hasProject = binding.hasProject
+             context.isGeneralProject = !binding.hasProject
+             context.hasSession = true
++            // [fix] factory 未装上时也补齐动态状态（与 installFactory 同一路）。
++            fillDynamicAvailability(into: &context, root: binding.projectRoot,
++                                    sessionID: sessionID,
++                                    references: binding.attachmentReferencesProvider?())
+         } else {
+             context = DylixToolContext()
++            // [fix] 无绑定时也补齐与安装有关的动态状态（工具包、builtin 技能），
++            // 否则一般会话里 sandbox_reverse / agent_skill_read 永远不出现。
++            fillDynamicAvailability(into: &context, root: "", sessionID: sessionID, references: nil)
+         }
+         context.imageCapable = imageCapable
+         context.loadedToolNames = loadedToolNames
+         return context
+     }
+ 
++    /// [fix] 把 ObjC 运行时当作唯一事实来源，补齐主对话 context 里
++    /// 从未被填过的动态状态。未修之前，installFactory / current() 只填
++    /// hasProject / hasSession / attachmentCount / attachmentIDs，其余
++    /// 一律留默认值（false / 空），所以 sandbox_reverse /
++    /// sandbox_install_tools / binary_inspect / classdump_* /
++    /// agent_skill_read / flex_* 在主对话里永远不出现——不管工具装没装、
++    /// 附件带没带。这不是懒加载的问题，是状态根本没接线。
++    /// 做法与 ObjC 侧 AIRuntime.toolContext 同一来源，不凭空构造：
++    ///   - 工具包是否装好：直接读 TFAIISHRuntime（与 ObjC
++    ///     candidateSchemas 同一判断）。
++    ///   - 附件派生的 ID（binaryIDs / ipaIDs / headerIDs / skillIDs /
++    ///     attachmentIDs）：调 TFAIToolContext()——ObjC 侧算 toolContext
++    ///     用的同一个 C 函数，它会对附件清单做文件系统校验（staged
++    ///     文件必须真实存在），未 stage 的附件不会凭空变成 ID。
++    ///   - FLEX 现场/实时/触摸：直接读 DXFlexBridge（与 ObjC
++    ///     toolContext 同一来源）。
++    /// 全部是只读查询，没有写操作；每轮 schema 计算时调用一次，与
++    /// ObjC 侧每次取 toolContext 的开销相同。
++    private static func fillDynamicAvailability(into context: inout DylixToolContext,
++                                                root: String,
++                                                sessionID: String,
++                                                references: [String: [String: Any]]?) {
++        // 工具包是否已装好：与会话无关的安装事实，直接读 ObjC 运行时。
++        context.reverseToolsAvailable = TFAIISHRuntime.reverseToolsAvailable()
++        context.developerToolsAvailable = TFAIISHRuntime.developerToolsAvailable()
++        // FLEX：与会话绑定的现场状态，直接读 DXFlexBridge。
++        // shared() 返回的是可空的 DXFlexBridge?，context(forSession:)
++        // 返回的是 [AnyHashable: Any]?（NSDictionary * 的 Swift 桥接），
++        // 都要按可空 / [AnyHashable: Any] 处理，不要写 NSDictionary。
++        if let flex = DXFlexBridge.shared() {
++            context.flexContextAvailable = flex.hasContext(forSession: sessionID)
++            context.flexLiveAvailable = flex.hasLiveAgent(forSession: sessionID)
++            if let snapshot = flex.context(forSession: sessionID),
++               let caps = snapshot["capabilities"] as? [String: Any] {
++                context.flexTouchAvailable = (caps["touchGestures"] as? Bool) ?? false
++            }
++        }
++        // 附件派生的 ID：与 ObjC 侧同一函数、同一校验。references 为空
++        // 时传空字典，仍能算出 builtin 技能（skillIDs 不依赖附件）。
++        // bridge / approval / readOnly 三个参数只影响返回字典里我们
++        // 不读的 hasBridge / hasApproval / readOnly 三个键，不影响 ID。
++        let refs = (references ?? [:]) as [AnyHashable: Any]
++        guard let objcDict = TFAIToolContext(root, sessionID, refs, false, false, false) else { return }
++        guard let objc = objcDict as? [String: Any] else { return }
++        if let ids = objc["binaryIDs"] as? [String] { context.binaryIDs = ids }
++        if let ids = objc["ipaIDs"] as? [String] { context.ipaIDs = ids }
++        if let ids = objc["headerIDs"] as? [String] { context.headerIDs = ids }
++        if let ids = objc["skillIDs"] as? [String] {
++            context.skillIDs = ids
++            context.skillsAvailable = !ids.isEmpty
++        }
++        if let ids = objc["attachmentIDs"] as? [String] {
++            context.attachmentIDs = ids
++            context.attachmentCount = ids.count
++        }
++    }
++
+     /// [merge-v2 stage2b] 应用层在启动时调一次（AppDelegate
+     /// didFinishLaunching），把 factory 接上。此前 factory 从未被赋值，
+     /// current() 只能走 binding 回退分支；接上后 context 统一从会话的
+@@ -1334,21 +1398,25 @@
+     /// projectID（与 ObjC 侧会话记录的 projectRoot / associatedProjectID
+     /// 同一套语义），附件数量/ID 取 binding 的 attachmentReferencesProvider
+     /// （由 A1 运行时在绑定时填入；未填时为 0/空，与回退分支一致）。
+-    /// FLEX 可用性、grants、模块开关等动态状态仍按 DylixToolContext
+-    /// 默认值——它们的真值在 ObjC 运行时（TFAIChat 的 toolContext）里，
+-    /// 等 A1 三整块落地后由 binding 的 provider 补齐，不在此凭空构造。
++    /// [fix] 动态状态不再留默认值：见 fillDynamicAvailability。
+     static func installFactory() {
+         factory = { sessionID in
+             var context = DylixToolContext()
++            var root = ""
++            var references: [String: [String: Any]]? = nil
+             if let binding = DylixSessionBindingStore.binding(for: sessionID) {
+                 context.hasProject = binding.hasProject
+                 context.isGeneralProject = !binding.hasProject
+                 context.hasSession = true
+-                if let references = binding.attachmentReferencesProvider?() {
++                root = binding.projectRoot
++                references = binding.attachmentReferencesProvider?()
++                if let references {
+                     context.attachmentCount = references.count
+                     context.attachmentIDs = Array(references.keys)
+                 }
+             }
++            // [fix] 补齐动态状态（工具包、附件派生 ID、技能、FLEX）。
++            fillDynamicAvailability(into: &context, root: root, sessionID: sessionID, references: references)
+             return context
+         }
+     }
+diff -ruN a/Dylix.xcodeproj/project.pbxproj b/Dylix.xcodeproj/project.pbxproj
+--- a/Dylix.xcodeproj/project.pbxproj	2026-12-05 23:41:55.235315490 +0800
++++ b/Dylix.xcodeproj/project.pbxproj	2026-12-05 23:41:55.237248759 +0800
+@@ -15,6 +15,7 @@
+ 		F4A340000000000000000022 /* VendorFrameworks in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000012 /* VendorFrameworks */; };
+ 		F4A340000000000000000021 /* Include in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000011 /* Include */; };
+ 		F4A340000000000000000020 /* ClangInclude in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000010 /* ClangInclude */; };
++		F4A340000000000000000033 /* AgentSkills in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000032 /* AgentSkills */; };
+ 		E5D1B0000000000000000001 /* SDK.zip in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000001 /* SDK.zip */; };
+ 		E5D1B0000000000000000002 /* SDKResource.plist in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000002 /* SDKResource.plist */; };
+ 		E5D1B0000000000000000003 /* SDK26Resource.plist in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000003 /* SDK26Resource.plist */; };
+@@ -919,6 +920,7 @@
+ 		F4A340000000000000000012 /* VendorFrameworks */ = {isa = PBXFileReference; lastKnownFileType = folder; name = VendorFrameworks; path = DylixResources/VendorFrameworks; sourceTree = SOURCE_ROOT; };
+ 		F4A340000000000000000011 /* Include */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Include; path = DylixResources/Include; sourceTree = SOURCE_ROOT; };
+ 		F4A340000000000000000010 /* ClangInclude */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ClangInclude; path = DylixResources/ClangInclude; sourceTree = SOURCE_ROOT; };
++		F4A340000000000000000032 /* AgentSkills */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentSkills; path = DylixResources/AgentSkills; sourceTree = SOURCE_ROOT; };
+ 		0ED149397BEA7E0408C92688 /* GroupVoiceModelsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GroupVoiceModelsView.swift; sourceTree = "<group>"; };
+ 		0F5379380323FA8C6477708C /* GroupSlotPicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GroupSlotPicker.swift; sourceTree = "<group>"; };
+ 		16FF3462D09402F14B610CD6 /* VoiceWaveformView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoiceWaveformView.swift; sourceTree = "<group>"; };
+@@ -2307,6 +2309,7 @@
+ 				F4A340000000000000000012 /* VendorFrameworks */,
+ 				F4A340000000000000000011 /* Include */,
+ 				F4A340000000000000000010 /* ClangInclude */,
++				F4A340000000000000000032 /* AgentSkills */,
+ 			);
+ 			name = Dylix;
+ 			sourceTree = "<group>";
+@@ -4136,6 +4139,7 @@
+ 				F4A340000000000000000022 /* VendorFrameworks in Resources */,
+ 				F4A340000000000000000021 /* Include in Resources */,
+ 				F4A340000000000000000020 /* ClangInclude in Resources */,
++				F4A340000000000000000033 /* AgentSkills in Resources */,
+ 			);
+ 			runOnlyForDeploymentPostprocessing = 0;
+ 		};
+diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
+--- a/DylixAI/ObjC/Tools/TFAIToolbox.m	2026-12-05 23:41:55.197904798 +0800
++++ b/DylixAI/ObjC/Tools/TFAIToolbox.m	2026-12-05 23:41:55.199455934 +0800
 @@ -64,7 +64,7 @@
  @end
  @implementation TFAIToolbox
@@ -81,212 +345,18 @@
   else if([@[@"apply_approved_patch",@"create_file",@"request_delete"] containsObject:name])result=[self applyEdits:copy[@"edits"] error:&error];
   else if([name isEqual:@"create_directory"]){NSString *full=TFAISafePath(self.root,args[@"path"],YES,&error);if(full&&![NSFileManager.defaultManager fileExistsAtPath:full]&&[NSFileManager.defaultManager createDirectoryAtPath:full withIntermediateDirectories:YES attributes:nil error:&error])result=@{@"path":args[@"path"],@"created":@YES};else if(!error)Error(&error,@"目录目标在批准后发生变化");}
   else if([name isEqual:@"git_stage"]){BOOL valid=YES;for(NSString *path in args[@"paths"])if(!TFAISafePath(self.root,path,NO,&error)){valid=NO;break;}if(valid&&[self.git stage:args[@"paths"] remove:[args[@"unstage"] boolValue] error:&error])result=@{@"paths":args[@"paths"],@"unstaged":@([args[@"unstage"] boolValue]),@"status":@"completed"};}
---- a/Agent/Dylix/DylixToolDefinitions.swift
-+++ b/Agent/Dylix/DylixToolDefinitions.swift
-@@ -1319,14 +1319,75 @@
-             context.hasProject = binding.hasProject
-             context.isGeneralProject = !binding.hasProject
-             context.hasSession = true
-+            // [fix] factory 未装上时也补齐动态状态（与 installFactory 同一路）。
-+            fillDynamicAvailability(into: &context, root: binding.projectRoot,
-+                                    sessionID: sessionID,
-+                                    references: binding.attachmentReferencesProvider?())
-         } else {
-             context = DylixToolContext()
-+            // [fix] 无绑定时也补齐与安装有关的动态状态（工具包、builtin 技能），
-+            // 否则一般会话里 sandbox_reverse / agent_skill_read 永远不出现。
-+            fillDynamicAvailability(into: &context, root: "", sessionID: sessionID, references: nil)
-         }
-         context.imageCapable = imageCapable
-         context.loadedToolNames = loadedToolNames
-         return context
-     }
- 
-+    /// [fix] 把 ObjC 运行时当作唯一事实来源，补齐主对话 context 里
-+    /// 从未被填过的动态状态。未修之前，installFactory / current() 只填
-+    /// hasProject / hasSession / attachmentCount / attachmentIDs，其余
-+    /// 一律留默认值（false / 空），所以 sandbox_reverse /
-+    /// sandbox_install_tools / binary_inspect / classdump_* /
-+    /// agent_skill_read / flex_* 在主对话里永远不出现——不管工具装没装、
-+    /// 附件带没带。这不是懒加载的问题，是状态根本没接线。
-+    /// 做法与 ObjC 侧 AIRuntime.toolContext 同一来源，不凭空构造：
-+    ///   - 工具包是否装好：直接读 TFAIISHRuntime（与 ObjC
-+    ///     candidateSchemas 同一判断）。
-+    ///   - 附件派生的 ID（binaryIDs / ipaIDs / headerIDs / skillIDs /
-+    ///     attachmentIDs）：调 TFAIToolContext()——ObjC 侧算 toolContext
-+    ///     用的同一个 C 函数，它会对附件清单做文件系统校验（staged
-+    ///     文件必须真实存在），未 stage 的附件不会凭空变成 ID。
-+    ///   - FLEX 现场/实时/触摸：直接读 DXFlexBridge（与 ObjC
-+    ///     toolContext 同一来源）。
-+    /// 全部是只读查询，没有写操作；每轮 schema 计算时调用一次，与
-+    /// ObjC 侧每次取 toolContext 的开销相同。
-+    private static func fillDynamicAvailability(into context: inout DylixToolContext,
-+                                                root: String,
-+                                                sessionID: String,
-+                                                references: [String: [String: Any]]?) {
-+        // 工具包是否已装好：与会话无关的安装事实，直接读 ObjC 运行时。
-+        context.reverseToolsAvailable = TFAIISHRuntime.reverseToolsAvailable()
-+        context.developerToolsAvailable = TFAIISHRuntime.developerToolsAvailable()
-+        // FLEX：与会话绑定的现场状态，直接读 DXFlexBridge。
-+        let flex = DXFlexBridge.shared()
-+        context.flexContextAvailable = flex.hasContext(forSession: sessionID)
-+        context.flexLiveAvailable = flex.hasLiveAgent(forSession: sessionID)
-+        if let snapshot: NSDictionary = flex.context(forSession: sessionID),
-+           let snapshotDict = snapshot as? [String: Any],
-+           let caps = snapshotDict["capabilities"] as? [String: Any] {
-+            context.flexTouchAvailable = (caps["touchGestures"] as? Bool) ?? false
-+        }
-+        // 附件派生的 ID：与 ObjC 侧同一函数、同一校验。references 为空
-+        // 时传空字典，仍能算出 builtin 技能（skillIDs 不依赖附件）。
-+        // bridge / approval / readOnly 三个参数只影响返回字典里我们
-+        // 不读的 hasBridge / hasApproval / readOnly 三个键，不影响 ID。
-+        let refs = (references ?? [:]) as NSDictionary
-+        let objcDict: NSDictionary? = TFAIToolContext(root, sessionID, refs, false, false, false)
-+        guard let objc = objcDict as? [String: Any] else { return }
-+        if let ids = objc["binaryIDs"] as? [String] { context.binaryIDs = ids }
-+        if let ids = objc["ipaIDs"] as? [String] { context.ipaIDs = ids }
-+        if let ids = objc["headerIDs"] as? [String] { context.headerIDs = ids }
-+        if let ids = objc["skillIDs"] as? [String] {
-+            context.skillIDs = ids
-+            context.skillsAvailable = !ids.isEmpty
-+        }
-+        if let ids = objc["attachmentIDs"] as? [String] {
-+            context.attachmentIDs = ids
-+            context.attachmentCount = ids.count
-+        }
-+    }
-+
-     /// [merge-v2 stage2b] 应用层在启动时调一次（AppDelegate
-     /// didFinishLaunching），把 factory 接上。此前 factory 从未被赋值，
-     /// current() 只能走 binding 回退分支；接上后 context 统一从会话的
-@@ -1334,21 +1395,25 @@
-     /// projectID（与 ObjC 侧会话记录的 projectRoot / associatedProjectID
-     /// 同一套语义），附件数量/ID 取 binding 的 attachmentReferencesProvider
-     /// （由 A1 运行时在绑定时填入；未填时为 0/空，与回退分支一致）。
--    /// FLEX 可用性、grants、模块开关等动态状态仍按 DylixToolContext
--    /// 默认值——它们的真值在 ObjC 运行时（TFAIChat 的 toolContext）里，
--    /// 等 A1 三整块落地后由 binding 的 provider 补齐，不在此凭空构造。
-+    /// [fix] 动态状态不再留默认值：见 fillDynamicAvailability。
-     static func installFactory() {
-         factory = { sessionID in
-             var context = DylixToolContext()
-+            var root = ""
-+            var references: [String: [String: Any]]? = nil
-             if let binding = DylixSessionBindingStore.binding(for: sessionID) {
-                 context.hasProject = binding.hasProject
-                 context.isGeneralProject = !binding.hasProject
-                 context.hasSession = true
--                if let references = binding.attachmentReferencesProvider?() {
-+                root = binding.projectRoot
-+                references = binding.attachmentReferencesProvider?()
-+                if let references {
-                     context.attachmentCount = references.count
-                     context.attachmentIDs = Array(references.keys)
-                 }
-             }
-+            // [fix] 补齐动态状态（工具包、附件派生 ID、技能、FLEX）。
-+            fillDynamicAvailability(into: &context, root: root, sessionID: sessionID, references: references)
-             return context
-         }
-     }
---- a/Agent/Dylix/DylixSessionBinding.swift
-+++ b/Agent/Dylix/DylixSessionBinding.swift
-@@ -36,11 +36,41 @@
-     var hasProject: Bool { !projectRoot.isEmpty }
- 
-     /// 按绑定造一个后端实例（注入 projectBridge / 附件清单 / 授权来源）。
--    func makeBackend() -> DylixObjCToolBackend {
-+    /// [fix] 同时注入「已选输入」的三个 provider：否则 binary_inspect /
-+    /// sandbox_reverse / classdump_export / classdump_headers 在执行时
-+    /// 一律报「请先附加」——后端里这三个 provider 默认就是空（见
-+    /// DylixObjCToolBackend.selectedBinaryInputsProvider 等），而
-+    /// makeBackend 原本根本没设它们。
-+    /// 值的来源与 ObjC 侧 AIRuntime.selectedBinaryInputs /
-+    /// selectedClassDumpInputs / selectedClassDumpJobs 同一函数：
-+    /// TFAIToolContext() 对附件清单的校验结果（staged 文件必须真实存在）。
-+    /// sessionID 用来让 TFAIToolContext 查到该会话的状态；缺省为空字
-+    /// 符串时仍能算出 ID，保持旧调用点可编译。
-+    func makeBackend(sessionID: String = "") -> DylixObjCToolBackend {
-         let backend = DylixObjCToolBackend()
-         backend.projectBridge = projectBridge
-         backend.attachmentReferencesProvider = attachmentReferencesProvider
-         backend.policyProvider = policyProvider
-+        // 下面三个闭包在工具执行时才求值（附件可能在会话进行中才被 stage），
-+        // 每次调用都重新读一次附件清单与文件系统，与 ObjC 侧每次取
-+        // toolContext 的行为一致。只捕获 root / sessionID / 附件清单闭包，
-+        // 不捕获 binding 本身，不形成保留环。
-+        let root = projectRoot
-+        let refsProvider = attachmentReferencesProvider
-+        let toolContextIDs: () -> [String: Any] = {
-+            let refs = (refsProvider?() ?? [:]) as NSDictionary
-+            let objcDict: NSDictionary? = TFAIToolContext(root, sessionID, refs, false, false, false)
-+            return (objcDict as? [String: Any]) ?? [:]
-+        }
-+        backend.selectedBinaryInputsProvider = {
-+            Set(toolContextIDs()["binaryIDs"] as? [String] ?? [])
-+        }
-+        backend.selectedClassDumpInputsProvider = {
-+            Set(toolContextIDs()["ipaIDs"] as? [String] ?? [])
-+        }
-+        backend.selectedClassDumpJobsProvider = {
-+            Set(toolContextIDs()["headerIDs"] as? [String] ?? [])
-+        }
-         return backend
-     }
- 
---- a/Agent/Chat/AIChatViewModel+ConcurrentTools.swift
-+++ b/Agent/Chat/AIChatViewModel+ConcurrentTools.swift
-@@ -1347,7 +1347,7 @@
-         let state = DylixToolRouterStateStore.shared.state(for: sid)
-         let binding = DylixSessionBindingStore.binding(for: sessionId)
-         await MainActor.run { binding?.rebindRuntime(sessionID: sid) }
--        let backend = binding?.makeBackend() ?? DylixObjCToolBackend()
-+        let backend = binding?.makeBackend(sessionID: sid) ?? DylixObjCToolBackend()
-         let context = DylixToolCallContext(
-             projectRoot: binding?.projectRoot ?? "",
-             projectID: binding?.projectID ?? "general",
---- a/Agent/Dylix/DylixDefaultSubtaskExecutor.swift
-+++ b/Agent/Dylix/DylixDefaultSubtaskExecutor.swift
-@@ -64,7 +64,7 @@
-     init(backendProvider: ((String) -> DylixObjCToolBackend?)? = nil,
-          parentViewModelProvider: (() -> AIChatViewModel?)? = nil) {
-         self.backendProvider = backendProvider ?? { parentSessionID in
--            DylixSessionBindingStore.binding(for: parentSessionID)?.makeBackend()
-+            DylixSessionBindingStore.binding(for: parentSessionID)?.makeBackend(sessionID: parentSessionID)
-         }
-         self.parentViewModelProvider = parentViewModelProvider
-     }
---- a/Dylix.xcodeproj/project.pbxproj
-+++ b/Dylix.xcodeproj/project.pbxproj
-@@ -15,6 +15,7 @@
- 		F4A340000000000000000022 /* VendorFrameworks in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000012 /* VendorFrameworks */; };
- 		F4A340000000000000000021 /* Include in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000011 /* Include */; };
- 		F4A340000000000000000020 /* ClangInclude in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000010 /* ClangInclude */; };
-+		F4A340000000000000000033 /* AgentSkills in Resources */ = {isa = PBXBuildFile; fileRef = F4A340000000000000000032 /* AgentSkills */; };
- 		E5D1B0000000000000000001 /* SDK.zip in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000001 /* SDK.zip */; };
- 		E5D1B0000000000000000002 /* SDKResource.plist in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000002 /* SDKResource.plist */; };
- 		E5D1B0000000000000000003 /* SDK26Resource.plist in Resources */ = {isa = PBXBuildFile; fileRef = E5D1A0000000000000000003 /* SDK26Resource.plist */; };
-@@ -919,6 +920,7 @@
- 		F4A340000000000000000012 /* VendorFrameworks */ = {isa = PBXFileReference; lastKnownFileType = folder; name = VendorFrameworks; path = DylixResources/VendorFrameworks; sourceTree = SOURCE_ROOT; };
- 		F4A340000000000000000011 /* Include */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Include; path = DylixResources/Include; sourceTree = SOURCE_ROOT; };
- 		F4A340000000000000000010 /* ClangInclude */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ClangInclude; path = DylixResources/ClangInclude; sourceTree = SOURCE_ROOT; };
-+		F4A340000000000000000032 /* AgentSkills */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentSkills; path = DylixResources/AgentSkills; sourceTree = SOURCE_ROOT; };
- 		0ED149397BEA7E0408C92688 /* GroupVoiceModelsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GroupVoiceModelsView.swift; sourceTree = "<group>"; };
- 		0F5379380323FA8C6477708C /* GroupSlotPicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GroupSlotPicker.swift; sourceTree = "<group>"; };
- 		16FF3462D09402F14B610CD6 /* VoiceWaveformView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoiceWaveformView.swift; sourceTree = "<group>"; };
-@@ -2307,6 +2309,7 @@
- 				F4A340000000000000000012 /* VendorFrameworks */,
- 				F4A340000000000000000011 /* Include */,
- 				F4A340000000000000000010 /* ClangInclude */,
-+				F4A340000000000000000032 /* AgentSkills */,
- 			);
- 			name = Dylix;
- 			sourceTree = "<group>";
-@@ -4136,6 +4139,7 @@
- 				F4A340000000000000000022 /* VendorFrameworks in Resources */,
- 				F4A340000000000000000021 /* Include in Resources */,
- 				F4A340000000000000000020 /* ClangInclude in Resources */,
-+				F4A340000000000000000033 /* AgentSkills in Resources */,
- 			);
- 			runOnlyForDeploymentPostprocessing = 0;
- 		};
+diff -ruN a/Views/Settings/DylixPersonaListView.swift b/Views/Settings/DylixPersonaListView.swift
+--- a/Views/Settings/DylixPersonaListView.swift	2026-12-06 00:25:05.862316285 +0800
++++ b/Views/Settings/DylixPersonaListView.swift	2026-12-06 00:25:05.871262953 +0800
+@@ -105,7 +105,10 @@
+                 } else {
+                     ForEach(filtered) { persona in
+                         let selected = store.matchingMode != "auto" && store.activeID == persona.id
+-                        let active = store.enabled && effective?.id == persona.id
++                        // 编译器对这一行做类型推断会超时：拆成两步，
++                        // 先算是不是当前生效人设，再和开关做 &&。
++                        let isEffective = effective?.id == persona.id
++                        let active = store.enabled && isEffective
+                         // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
+                         // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
+                         let recommended = false
