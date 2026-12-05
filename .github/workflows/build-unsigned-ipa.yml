@@ -1,0 +1,187 @@
+# Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
+# Version 4 — consolidated fix (approval + tool availability + skills).
+#
+# HOW TO USE (see the chat message for the full foolproof steps):
+#   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
+#   2. In YOUR fork, upload the patch file dylix-ios-fix-all.patch to
+#      the repo ROOT (Add file -> Upload files). This one patch carries
+#      ALL FOUR fixes (it applies against base commit a6c2189 = 1.0.1):
+#        Fix A — Approval: plans + proposals + seen persist to plans.json
+#                 (TFAIToolbox.m). Without it every build approval fails
+#                 with "批准范围已变化或并非本地生成".
+#        Fix B — Main-chat tool availability: DylixToolContextProvider
+#                 now fills reverseToolsAvailable / developerToolsAvailable
+#                 (from TFAIISHRuntime), binaryIDs / ipaIDs / headerIDs /
+#                 skillIDs (from TFAIToolContext, same function the ObjC
+#                 runtime uses), and FLEX availability (from DXFlexBridge).
+#                 Without it sandbox_reverse / sandbox_install_tools /
+#                 agent_skill_read / flex_* never appear in the main chat.
+#        Fix C — Backend "selected inputs": DylixSessionBinding.makeBackend
+#                 now injects selectedBinaryInputsProvider /
+#                 selectedClassDumpInputsProvider / selectedClassDumpJobsProvider
+#                 (from TFAIToolContext). Without it binary_inspect /
+#                 sandbox_reverse / classdump_* always report "请先附加".
+#        Fix D — Skills bundling: DylixResources/AgentSkills is added to
+#                 the Xcode project, so the 11 Dylix skills are inside the
+#                 .ipa (previously the source had them but the built app
+#                 did not, so agent_skill_read had nothing to read).
+#      If the fixes are already in your fork's source, the apply step
+#      below detects them and skips the patch instead of failing.
+#   3. In YOUR fork, create this file at:
+#        .github/workflows/build-unsigned-ipa.yml
+#      (paste this whole file there, replacing the old v3 if present).
+#   4. GitHub repo page -> Actions tab -> "Build unsigned IPA" ->
+#      "Run workflow" -> Run workflow.
+#   5. When it finishes, download the "Dylix-unsigned-ipa" artifact,
+#      unzip it, and install the .ipa with SideStore.
+#
+# NOTES (read before you run it):
+# - The 8 FFmpeg/Rclone xcframeworks ARE already vendored in this repo
+#   (Vendor/FFmpeg/: FFmpeg, Rclone, libavcodec, libavfilter, libavformat,
+#   libavutil, libswresample, libswscale). No Mac build of FFmpeg is needed.
+# - The vendored toolchain xcframeworks (Vendor/*.xcframework) declare a
+#   DebugSymbolsPath (dSYMs) in their Info.plist, but the dSYMs folders
+#   were never shipped in the repo/tarball. Xcode fails the build with
+#   "Missing path .../dSYMs from XCFramework ... as defined by
+#   'DebugSymbolsPath'". The workflow strips those references before
+#   building (dSYMs are only debug symbols; removing the reference does
+#   not change the built app).
+# - The generate step downloads an 82 MB toolchain and compiles iSH
+#   libraries; expect the whole run to take a long time (30-90 min).
+# - The produced .ipa is UNSIGNED. It cannot be installed directly on
+#   a stock iPhone; sign it with SideStore/AltStore (free personal
+#   certificate, 7-day validity, same as any sideloaded app).
+# - This workflow has NOT been run end-to-end here (no Mac in this
+#   environment). If it fails, read the failing step's log first and
+#   report the exact error; do not assume which part broke.
+
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+
+      - name: Apply the consolidated fix (approval + tools + skills)
+        run: |
+          echo "--- Fix A: approval (plans.json persistence) ---"
+          if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m; then
+            echo "Fix A already present in the source."
+          else
+            echo "Fix A not present; will apply the patch below."
+          fi
+          echo "--- Fix B: main-chat tool availability ---"
+          if grep -q fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift; then
+            echo "Fix B already present in the source."
+          else
+            echo "Fix B not present; will apply the patch below."
+          fi
+          echo "--- Fix C: backend selected-input providers ---"
+          if grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift; then
+            echo "Fix C already present in the source."
+          else
+            echo "Fix C not present; will apply the patch below."
+          fi
+          echo "--- Fix D: skills bundled in the Xcode project ---"
+          if grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj; then
+            echo "Fix D already present in the source."
+          else
+            echo "Fix D not present; will apply the patch below."
+          fi
+          if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m \
+             && grep -q fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift \
+             && grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift \
+             && grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj; then
+            echo "All four fixes already present. Skipping patch."
+          elif git apply --check dylix-ios-fix-all.patch; then
+            git apply dylix-ios-fix-all.patch
+            echo "Consolidated patch applied."
+          else
+            echo "ERROR: patch does not apply and the fixes are not all present. The upstream repo has probably moved past the base commit (a6c2189). Ask for an updated patch."
+            exit 1
+          fi
+          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1) ---"
+          echo -n "Fix A savePlansAndProposals: "; grep -c savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m
+          echo -n "Fix B fillDynamicAvailability: "; grep -c fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift
+          echo -n "Fix C selectedBinaryInputsProvider: "; grep -c selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift
+          echo -n "Fix D AgentSkills in pbxproj: "; grep -c "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install build tools
+        run: brew install meson ninja libarchive zip
+
+      - name: Install Rust (for the classdump static lib)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, x86_64-apple-ios, aarch64-apple-darwin
+
+      # Runs MAC-GENERATED.md steps 1-4 and 6-8 (toolchain, rootfs,
+      # iSH headers, iSH libs, classdump, libgit2, SDK bundle).
+      # The FFmpeg/Rclone xcframeworks are already vendored in this repo
+      # (Vendor/FFmpeg/), so no FFmpeg build step is needed here.
+      # generate-all.sh may still report a MISS for its own step 5 and exit
+      # non-zero; this step is allowed to "fail" without stopping the job,
+      # and the real verdict comes from the xcodebuild step below.
+      - name: Generate Mac-side artifacts
+        run: ./scripts/mac/generate-all.sh || true
+
+      - name: Check FFmpeg/Rclone presence
+        run: |
+          echo "Vendor/FFmpeg contents:"
+          ls -la Vendor/FFmpeg/ || true
+          if [ -d Vendor/FFmpeg/FFmpeg.xcframework ]; then
+            echo "FFmpeg.xcframework present (vendored, no build needed)."
+          else
+            echo "WARNING: FFmpeg.xcframework is MISSING from Vendor/FFmpeg/. The link step below will likely fail."
+          fi
+
+      - name: Fix xcframeworks missing dSYMs
+        run: |
+          python3 - <<'EOF'
+          import plistlib, pathlib
+          for plist_path in pathlib.Path("Vendor").glob("*.xcframework/Info.plist"):
+              with open(plist_path, "rb") as f:
+                  data = plistlib.load(f)
+              changed = False
+              for lib in data.get("AvailableLibraries", []):
+                  if "DebugSymbolsPath" in lib:
+                      del lib["DebugSymbolsPath"]
+                      changed = True
+              if changed:
+                  with open(plist_path, "wb") as f:
+                      plistlib.dump(data, f)
+                  print(f"Removed DebugSymbolsPath from {plist_path}")
+              else:
+                  print(f"No DebugSymbolsPath in {plist_path}")
+          EOF
+
+      - name: Build unsigned .app
+        run: |
+          xcodebuild -project Dylix.xcodeproj -scheme Dylix \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build/DerivedData
+
+      - name: Package .ipa
+        run: |
+          APP=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "Built app: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r Dylix-unsigned.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dylix-unsigned-ipa
+          path: Dylix-unsigned.ipa
+          if-no-files-found: error
