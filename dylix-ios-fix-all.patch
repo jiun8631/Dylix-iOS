@@ -347,8 +347,8 @@ diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
   else if([name isEqual:@"git_stage"]){BOOL valid=YES;for(NSString *path in args[@"paths"])if(!TFAISafePath(self.root,path,NO,&error)){valid=NO;break;}if(valid&&[self.git stage:args[@"paths"] remove:[args[@"unstage"] boolValue] error:&error])result=@{@"paths":args[@"paths"],@"unstaged":@([args[@"unstage"] boolValue]),@"status":@"completed"};}
 diff -ruN a/Views/Settings/DylixPersonaListView.swift b/Views/Settings/DylixPersonaListView.swift
 --- a/Views/Settings/DylixPersonaListView.swift	2026-12-06 00:25:05.862316285 +0800
-+++ b/Views/Settings/DylixPersonaListView.swift	2026-12-06 00:25:05.871262953 +0800
-@@ -105,7 +105,10 @@
++++ b/Views/Settings/DylixPersonaListView.swift	2026-12-06 10:17:08.511937614 +0800
+@@ -105,10 +105,17 @@
                  } else {
                      ForEach(filtered) { persona in
                          let selected = store.matchingMode != "auto" && store.activeID == persona.id
@@ -360,3 +360,20 @@ diff -ruN a/Views/Settings/DylixPersonaListView.swift b/Views/Settings/DylixPers
                          // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
                          // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
                          let recommended = false
++                        // 置顶按钮的两个三元表达式放在 Label 里也会让编译器
++                        // 推断超时：先在外面算好文案和图标名再传进去。
++                        let pinTitle = persona.pinned ? "取消置顶" : "置顶"
++                        let pinIcon = persona.pinned ? "pin.slash" : "pin.fill"
+                         DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
+                                             onSelect: { select(persona, selected: selected) },
+                                             onEdit: { editingPersona = persona })
+@@ -120,8 +127,7 @@
+                                     Label("删除", systemImage: "trash")
+                                 }
+                                 Button { togglePin(persona) } label: {
+-                                    Label(persona.pinned ? "取消置顶" : "置顶",
+-                                          systemImage: persona.pinned ? "pin.slash" : "pin.fill")
++                                    Label(pinTitle, systemImage: pinIcon)
+                                 }
+                                 .tint(.gray)
+                             }
