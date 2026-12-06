@@ -262,8 +262,8 @@ diff -ruN a/Dylix.xcodeproj/project.pbxproj b/Dylix.xcodeproj/project.pbxproj
  			runOnlyForDeploymentPostprocessing = 0;
  		};
 diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
---- a/DylixAI/ObjC/Tools/TFAIToolbox.m	2026-12-05 23:41:55.197904798 +0800
-+++ b/DylixAI/ObjC/Tools/TFAIToolbox.m	2026-12-05 23:41:55.199455934 +0800
+--- a/DylixAI/ObjC/Tools/TFAIToolbox.m
++++ b/DylixAI/ObjC/Tools/TFAIToolbox.m
 @@ -64,7 +64,7 @@
  @end
  @implementation TFAIToolbox
@@ -282,7 +282,7 @@ diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
   });
  }
  // Native directory-review entry only. No new model tool/schema or approval bypass.
-@@ -173,7 +173,7 @@
+@@ -173,16 +173,16 @@
     [edits addObject:@{@"path":path,@"before":before,@"after":after,@"hash":TFAIDigest(beforeData),@"exists":@(exists),@"afterExists":@YES,@"line":@1,@"kind":[path isEqual:@"MobileCompiler.json"]?@"configuration":exists?@"source":@"create"}];
    }
    if(error||!edits.count){Complete(completion,nil,error?:TFAIToolError(@"目录文件没有需要写回的差异"));return;}
@@ -291,8 +291,10 @@ diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
    [self prepare:request completion:completion];
   });
  }
-@@ -182,7 +182,7 @@
-  if(![plan isKindOfClass:NSDictionary.class]||![plan[@"id"] isKindOfClass:NSString.class])return Error(error,@"缺少本地工具预览");NSDictionary *known=self.plans[plan[@"id"]];if(!known||![TFAIJSON(known,nil) isEqual:TFAIJSON(plan,nil)])return Error(error,@"批准范围已变化或并非本地生成，请重新预览");if([plan[@"expires"] doubleValue]<NSDate.date.timeIntervalSince1970)return Error(error,@"预览已过期，请重新生成");return YES;
+ 
+ - (BOOL)validatePlan:(NSDictionary *)plan error:(NSError **)error {
+- if(![plan isKindOfClass:NSDictionary.class]||![plan[@"id"] isKindOfClass:NSString.class])return Error(error,@"缺少本地工具预览");NSDictionary *known=self.plans[plan[@"id"]];if(!known||![TFAIJSON(known,nil) isEqual:TFAIJSON(plan,nil)])return Error(error,@"批准范围已变化或并非本地生成，请重新预览");if([plan[@"expires"] doubleValue]<NSDate.date.timeIntervalSince1970)return Error(error,@"预览已过期，请重新生成");return YES;
++ if(![plan isKindOfClass:NSDictionary.class]||![plan[@"id"] isKindOfClass:NSString.class])return Error(error,@"缺少本地工具预览");NSDictionary *known=self.plans[plan[@"id"]];if(!known||![known isEqualToDictionary:plan])return Error(error,@"批准范围已变化或并非本地生成，请重新预览");if([plan[@"expires"] doubleValue]<NSDate.date.timeIntervalSince1970)return Error(error,@"预览已过期，请重新生成");return YES;
  }
  - (void)selectEdits:(NSArray<NSNumber *> *)indexes plan:(NSDictionary *)plan completion:(TFAIResult)completion {
 - NSDictionary *copy=Immutable(plan);dispatch_async(TMCGitService.queue,^{NSError *error=nil;if(self.cancelled||![self validatePlan:copy error:&error]){Complete(completion,nil,error?:TFAIToolError(@"执行已停止"));return;}NSArray *edits=copy[@"edits"];if(!edits.count||!indexes.count){Complete(completion,nil,TFAIToolError(@"至少选择一项修改"));return;}NSMutableArray *selected=[NSMutableArray new];NSMutableSet *seen=[NSMutableSet new];for(id index in indexes){if(![index isKindOfClass:NSNumber.class]||[index doubleValue]!=[index integerValue]||[index integerValue]<0||[index unsignedIntegerValue]>=edits.count||[seen containsObject:index]){Complete(completion,nil,TFAIToolError(@"修改选择范围有误"));return;}[seen addObject:index];[selected addObject:edits[[index unsignedIntegerValue]]];}NSMutableDictionary *next=[copy mutableCopy];next[@"id"]=NSUUID.UUID.UUIDString;next[@"edits"]=selected;next[@"summary"]=[NSString stringWithFormat:@"应用已选的 %lu 项修改",(unsigned long)selected.count];NSDictionary *frozen=Immutable(next);[self.plans removeObjectForKey:copy[@"id"]];self.plans[frozen[@"id"]]=frozen;Complete(completion,frozen,nil);});
@@ -345,7 +347,6 @@ diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
   else if([@[@"apply_approved_patch",@"create_file",@"request_delete"] containsObject:name])result=[self applyEdits:copy[@"edits"] error:&error];
   else if([name isEqual:@"create_directory"]){NSString *full=TFAISafePath(self.root,args[@"path"],YES,&error);if(full&&![NSFileManager.defaultManager fileExistsAtPath:full]&&[NSFileManager.defaultManager createDirectoryAtPath:full withIntermediateDirectories:YES attributes:nil error:&error])result=@{@"path":args[@"path"],@"created":@YES};else if(!error)Error(&error,@"目录目标在批准后发生变化");}
   else if([name isEqual:@"git_stage"]){BOOL valid=YES;for(NSString *path in args[@"paths"])if(!TFAISafePath(self.root,path,NO,&error)){valid=NO;break;}if(valid&&[self.git stage:args[@"paths"] remove:[args[@"unstage"] boolValue] error:&error])result=@{@"paths":args[@"paths"],@"unstaged":@([args[@"unstage"] boolValue]),@"status":@"completed"};}
-diff -ruN a/Views/Settings/DylixPersonaListView.swift b/Views/Settings/DylixPersonaListView.swift
 --- a/Views/Settings/DylixPersonaListView.swift	2026-12-06 00:25:05.862316285 +0800
 +++ b/Views/Settings/DylixPersonaListView.swift	2026-12-06 11:04:20.463069909 +0800
 @@ -104,34 +104,7 @@
