@@ -1,5 +1,5 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 17 — uploadable patch ZIP with safe auto-detection and apply
+# Version 18 — uploadable patch ZIP with safe auto-detection and apply
 # limited to one session and project; also includes existing build fixes
 # (approval + tools + skills + compile fixes + iOS build environment).
 #
@@ -167,6 +167,13 @@
 #                 configurePreset must use `try` without an `error:` argument;
 #                 `isReadOnly` must be module-visible for the toolbar extensions
 #                 in separate files. Completion markers require both fixes.
+#        Fix N — Objective-C compile fix in AIPolicy.m: the authorization patch
+#                 had rewritten three NSArray membership calls using Swift-like
+#                 `.containsObject(value)` syntax. Objective-C requires the
+#                 message form `[array containsObject:value]`; the invalid form
+#                 caused one cascading parser error and three direct errors.
+#                 The upload patch now uses valid message sends, and the
+#                 completion marker rejects the old dot-syntax regression.
 #      The workflow tests the actual source state independently for each
 #      patch. A complete patch already present is skipped. If not complete,
 #      it is applied only when `git apply --check` succeeds; a partial patch,
@@ -290,6 +297,10 @@ jobs:
               && grep -Fq 'DylixProjectAuthorizationStore' Agent/Dylix/DylixSessionBinding.swift \
               && grep -Fq 'isProjectEditTool' Agent/Dylix/DylixToolRouter.swift \
               && grep -Fq 'ProjectEditPreset(preset)' DylixAI/ObjC/Core/AIPolicy.m \
+              && grep -Fq 'static BOOL ReadTool(NSString *name){return [@[' DylixAI/ObjC/Core/AIPolicy.m \
+              && grep -Fq 'static BOOL FullPreset(NSString *preset){return [@[' DylixAI/ObjC/Core/AIPolicy.m \
+              && grep -Fq 'static BOOL KnownTool(NSString *name){return ReadTool(name)||[@[' DylixAI/ObjC/Core/AIPolicy.m \
+              && ! grep -Fq '].containsObject(' DylixAI/ObjC/Core/AIPolicy.m \
               && grep -Fq 'projectAuthorizationRevision' Views/Chat/AIChatView/AIChatView.swift \
               && grep -Fq 'func toggleProjectEditAuthorization()' Views/Chat/AIChatView/AIChatView+TrailingMenu.swift \
               && grep -Fq 'projectAuthorizationAvailable' Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift \
