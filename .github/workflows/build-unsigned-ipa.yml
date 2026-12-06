@@ -1,6 +1,6 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 8 — consolidated fix (approval + tools + skills + compile fixes)
-# + build-environment fix (DYLIX_LLD / Rust sim target).
+# Version 9 — consolidated fix (approval + tools + skills + compile fixes)
+# + build-environment fix (DYLIX_LLD / Rust sim target) + VDSO linker fix.
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
@@ -76,6 +76,20 @@
 #                 Rust target, which the classdump step needs (it failed
 #                 with "can't find crate for `std` ... target may not be
 #                 installed" without it).
+#        Fix J — VDSO linker fix (vendored iSH source, patch v5): the
+#                 iSH build now runs, but its first ninja step (the VDSO
+#                 ELF) fails with "clang: error: invalid linker name in
+#                 argument '-fuse-ld=lld'" — the Homebrew LLVM clang on
+#                 the runner rejects the bare name `lld`. The compile
+#                 check (check-cc-arm64.sh) only does `-c`, so it never
+#                 catches this. Vendor/iSH/vdso/arm64/meson.build now
+#                 finds ld.lld on PATH (build_ish.py puts an ld.lld
+#                 symlink there) and passes its full path
+#                 (`-fuse-ld=<full path>`), which clang accepts; it falls
+#                 back to the bare `-fuse-ld=lld` when ld.lld is not on
+#                 PATH. Without it libish.a / libish_emu.a are never
+#                 built and the Xcode link fails with
+#                 "ld: library 'ish_emu' not found".
 #      If the fixes are already in your fork's source, the apply step
 #      below detects them and skips the patch instead of failing.
 #   3. In YOUR fork, create this file at:
@@ -169,6 +183,12 @@ jobs:
           else
             echo "Fix H not present; will apply the patch below."
           fi
+          echo "--- Fix J: VDSO meson.build uses full ld.lld path ---"
+          if grep -F -q "find_program('ld.lld'" Vendor/iSH/vdso/arm64/meson.build; then
+            echo "Fix J already present in the source."
+          else
+            echo "Fix J not present; will apply the patch below."
+          fi
           if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m \
              && grep -q fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift \
              && grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift \
@@ -176,8 +196,9 @@ jobs:
              && grep -F -q 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift \
              && grep -F -q 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift \
              && grep -F -q 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift \
-             && grep -F -q 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift; then
-            echo "All eight fixes already present. Skipping patch."
+             && grep -F -q 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift \
+             && grep -F -q "find_program('ld.lld'" Vendor/iSH/vdso/arm64/meson.build; then
+            echo "All nine fixes already present. Skipping patch."
           elif git apply --check dylix-ios-fix-all.patch; then
             git apply dylix-ios-fix-all.patch
             echo "Consolidated patch applied."
@@ -185,7 +206,7 @@ jobs:
             echo "ERROR: patch does not apply and the fixes are not all present. The upstream repo has probably moved past the base commit (a6c2189). Ask for an updated patch."
             exit 1
           fi
-          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1, E=4, F=1, G=1, H=1) ---"
+          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1, E=4, F=1, G=1, H=1, J=1) ---"
           echo -n "Fix A savePlansAndProposals: "; grep -c savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m
           echo -n "Fix B fillDynamicAvailability: "; grep -c fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift
           echo -n "Fix C selectedBinaryInputsProvider: "; grep -c selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift
@@ -194,6 +215,7 @@ jobs:
           echo -n "Fix F isEffective split: "; grep -F -c 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift
           echo -n "Fix G pinTitle split: "; grep -F -c 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift
           echo -n "Fix H personaRow method: "; grep -F -c 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift
+          echo -n "Fix J ld.lld lookup: "; grep -F -c "find_program('ld.lld'" Vendor/iSH/vdso/arm64/meson.build
 
       - name: Show Xcode version
         run: xcodebuild -version
