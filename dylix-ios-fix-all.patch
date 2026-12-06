@@ -347,33 +347,86 @@ diff -ruN a/DylixAI/ObjC/Tools/TFAIToolbox.m b/DylixAI/ObjC/Tools/TFAIToolbox.m
   else if([name isEqual:@"git_stage"]){BOOL valid=YES;for(NSString *path in args[@"paths"])if(!TFAISafePath(self.root,path,NO,&error)){valid=NO;break;}if(valid&&[self.git stage:args[@"paths"] remove:[args[@"unstage"] boolValue] error:&error])result=@{@"paths":args[@"paths"],@"unstaged":@([args[@"unstage"] boolValue]),@"status":@"completed"};}
 diff -ruN a/Views/Settings/DylixPersonaListView.swift b/Views/Settings/DylixPersonaListView.swift
 --- a/Views/Settings/DylixPersonaListView.swift	2026-12-06 00:25:05.862316285 +0800
-+++ b/Views/Settings/DylixPersonaListView.swift	2026-12-06 10:17:08.511937614 +0800
-@@ -105,10 +105,17 @@
++++ b/Views/Settings/DylixPersonaListView.swift	2026-12-06 11:04:20.463069909 +0800
+@@ -104,34 +104,7 @@
+                     .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
                  } else {
                      ForEach(filtered) { persona in
-                         let selected = store.matchingMode != "auto" && store.activeID == persona.id
+-                        let selected = store.matchingMode != "auto" && store.activeID == persona.id
 -                        let active = store.enabled && effective?.id == persona.id
-+                        // 编译器对这一行做类型推断会超时：拆成两步，
-+                        // 先算是不是当前生效人设，再和开关做 &&。
-+                        let isEffective = effective?.id == persona.id
-+                        let active = store.enabled && isEffective
-                         // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
-                         // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
-                         let recommended = false
-+                        // 置顶按钮的两个三元表达式放在 Label 里也会让编译器
-+                        // 推断超时：先在外面算好文案和图标名再传进去。
-+                        let pinTitle = persona.pinned ? "取消置顶" : "置顶"
-+                        let pinIcon = persona.pinned ? "pin.slash" : "pin.fill"
-                         DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
-                                             onSelect: { select(persona, selected: selected) },
-                                             onEdit: { editingPersona = persona })
-@@ -120,8 +127,7 @@
-                                     Label("删除", systemImage: "trash")
-                                 }
-                                 Button { togglePin(persona) } label: {
+-                        // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
+-                        // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
+-                        let recommended = false
+-                        DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
+-                                            onSelect: { select(persona, selected: selected) },
+-                                            onEdit: { editingPersona = persona })
+-                            .listRowBackground(Color.clear)
+-                            .listRowSeparator(.hidden)
+-                            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
+-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+-                                Button(role: .destructive) { personaToDelete = persona } label: {
+-                                    Label("删除", systemImage: "trash")
+-                                }
+-                                Button { togglePin(persona) } label: {
 -                                    Label(persona.pinned ? "取消置顶" : "置顶",
 -                                          systemImage: persona.pinned ? "pin.slash" : "pin.fill")
-+                                    Label(pinTitle, systemImage: pinIcon)
-                                 }
-                                 .tint(.gray)
-                             }
+-                                }
+-                                .tint(.gray)
+-                            }
+-                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+-                                if persona.isBuiltin {
+-                                    Button { personaToReset = persona } label: {
+-                                        Label("恢复原文", systemImage: "arrow.counterclockwise")
+-                                    }
+-                                }
+-                            }
++                        personaRow(for: persona)
+                     }
+                 }
+             } header: {
+@@ -207,6 +180,45 @@
+         } message: { message in Text(message) }
+     }
+ 
++    // 列表行抽成独立的 @ViewBuilder 方法：之前把整行（RowCard +
++    // 修饰符 + 两组 swipeActions）直接写在 ForEach 里，编译器要把
++    // 整个 List 一次推断完，连续三处报“unable to type-check in
++    // reasonable time”（第 108 行、第 125 行、第 110 行）。抽出来后
++    // ForEach 里只剩一次调用，这行单独推断，不再拖垮整个 List。
++    @ViewBuilder
++    private func personaRow(for persona: DylixPersona) -> some View {
++        let selected = store.matchingMode != "auto" && store.activeID == persona.id
++        let isEffective = effective?.id == persona.id
++        let active = store.enabled && isEffective
++        // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
++        // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
++        let recommended = false
++        let pinTitle = persona.pinned ? "取消置顶" : "置顶"
++        let pinIcon = persona.pinned ? "pin.slash" : "pin.fill"
++        DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
++                            onSelect: { select(persona, selected: selected) },
++                            onEdit: { editingPersona = persona })
++            .listRowBackground(Color.clear)
++            .listRowSeparator(.hidden)
++            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
++            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
++                Button(role: .destructive) { personaToDelete = persona } label: {
++                    Label("删除", systemImage: "trash")
++                }
++                Button { togglePin(persona) } label: {
++                    Label(pinTitle, systemImage: pinIcon)
++                }
++                .tint(.gray)
++            }
++            .swipeActions(edge: .leading, allowsFullSwipe: false) {
++                if persona.isBuiltin {
++                    Button { personaToReset = persona } label: {
++                        Label("恢复原文", systemImage: "arrow.counterclockwise")
++                    }
++                }
++            }
++    }
++
+     private func select(_ persona: DylixPersona, selected: Bool) {
+         if store.matchingMode == "auto" {
+             if let error = store.setMatchingMode("manual") { errorMessage = error.localizedDescription; return }
