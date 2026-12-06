@@ -1,7 +1,7 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 10 — consolidated fix (approval + tools + skills + compile fixes)
-# + build-environment fix (DYLIX_LLD / Rust sim target / separate lld)
-# + VDSO linker fix.
+# Version 11 — consolidated fix (approval + tools + skills + compile fixes)
+# + build-environment fixes (DYLIX_LLD / Rust sim target / separate lld /
+# iOS 16.4 SDK / stale toolchain) + VDSO linker fix.
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
@@ -101,6 +101,37 @@
 #                 PATH. Without it libish.a / libish_emu.a are never
 #                 built and the Xcode link fails with
 #                 "ld: library 'ish_emu' not found".
+#        Fix K — iOS 16.4 SDK (workflow only): the Xcode build fails with
+#                 `error: The file "SDK.zip" couldn't be opened because
+#                 there is no such file`, because step 8 (08-sdk.sh) cannot
+#                 run: `DylixResources/SDK/SDKSettings.plist` is missing.
+#                 The SDK is gitignored ("Locally supplied Apple SDK (not
+#                 redistributed with this source tree)") and is NOT in the
+#                 repo, so the workflow must fetch it. It sparse-checkouts
+#                 iPhoneOS16.4.sdk from xybp888/iOS-SDKs (verified:
+#                 SDKSettings.plist Version 16.4, usr/include/stdio.h
+#                 present — exactly what 08-sdk.sh requires) and places
+#                 it at DylixResources/SDK/ before the generate step.
+#                 Apple does not distribute a standalone iOS SDK; the
+#                 theos/sdks repo has no 16.4 (it jumps 15.6 -> 16.5), so
+#                 xybp888/iOS-SDKs is the source. The workflow also drops
+#                 the `|| true` after generate-all.sh so a failed generate
+#                 step stops the job immediately instead of surfacing
+#                 later as a confusing Xcode error, and adds a
+#                 "Verify required SDK resources" step that checks
+#                 SDK.zip / SDKResource.plist / SDK26Resource.plist exist
+#                 and that SDK.zip contains SDKSettings.plist and
+#                 usr/include/stdio.h.
+#        Fix L — stale toolchain xcframework (workflow only): step 1
+#                 fails with "Existing dependency differs; move it aside
+#                 before retrying: Vendor/ios_system.xcframework" because
+#                 the vendored ios_system.xcframework does not match the
+#                 hashes in scripts/dependencies.lock.json, and
+#                 fetch_toolchain.py refuses to overwrite it. The workflow
+#                 now removes the vendored toolchain xcframeworks
+#                 (clang, ios_system, libLLVM, lld, perl) before the
+#                 generate step, so fetch_toolchain.py installs fresh ones
+#                 from the Dylix-toolchain-v1.tar.gz it downloads.
 #      If the fixes are already in your fork's source, the apply step
 #      below detects them and skips the patch instead of failing.
 #   3. In YOUR fork, create this file at:
@@ -249,13 +280,44 @@ jobs:
           # with "can't find crate for `std`".
           targets: aarch64-apple-ios, x86_64-apple-ios, aarch64-apple-darwin, aarch64-apple-ios-sim
 
+      # Fix K: fetch the iOS 16.4 SDK. It is gitignored and NOT in the repo,
+      # so 08-sdk.sh cannot run without it and the Xcode build later fails
+      # on the missing SDK.zip. Source: xybp888/iOS-SDKs (theos/sdks has no
+      # 16.4). Sparse checkout keeps the download to just this one SDK.
+      - name: Install iOS 16.4 SDK
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ios-sdks
+          git clone --filter=blob:none --sparse --depth 1 https://github.com/xybp888/iOS-SDKs /tmp/ios-sdks
+          cd /tmp/ios-sdks
+          git sparse-checkout set iPhoneOS16.4.sdk
+          test -f iPhoneOS16.4.sdk/SDKSettings.plist
+          test -f iPhoneOS16.4.sdk/usr/include/stdio.h
+          SDK_VERSION=$(python3 -c "import plistlib; print(plistlib.load(open('iPhoneOS16.4.sdk/SDKSettings.plist','rb')).get('Version'))")
+          echo "SDK Version: $SDK_VERSION"
+          test "$SDK_VERSION" = "16.4"
+          mkdir -p "$GITHUB_WORKSPACE/DylixResources"
+          rm -rf "$GITHUB_WORKSPACE/DylixResources/SDK"
+          mv iPhoneOS16.4.sdk "$GITHUB_WORKSPACE/DylixResources/SDK"
+          echo "Installed DylixResources/SDK (Version 16.4)."
+
+      # Fix L: the vendored toolchain xcframeworks do not match
+      # dependencies.lock.json (notably ios_system), and fetch_toolchain.py
+      # refuses to overwrite them. Remove them so step 1 installs fresh
+      # ones from the toolchain tar it downloads.
+      - name: Remove stale toolchain xcframeworks
+        run: |
+          rm -rf Vendor/clang.xcframework Vendor/ios_system.xcframework Vendor/libLLVM.xcframework Vendor/lld.xcframework Vendor/perl.xcframework
+          echo "Removed vendored toolchain xcframeworks; step 1 will reinstall them from the tar."
+
       # Runs MAC-GENERATED.md steps 1-4 and 6-8 (toolchain, rootfs,
       # iSH headers, iSH libs, classdump, libgit2, SDK bundle).
       # The FFmpeg/Rclone xcframeworks are already vendored in this repo
       # (Vendor/FFmpeg/), so no FFmpeg build step is needed here.
-      # generate-all.sh may still report a MISS for its own step 5 and exit
-      # non-zero; this step is allowed to "fail" without stopping the job,
-      # and the real verdict comes from the xcodebuild step below.
+      # NOTE: no `|| true` here on purpose. generate-all.sh exits non-zero
+      # when a step fails; swallowing that only delays the failure to the
+      # Xcode build, where it shows up as a confusing missing-file error
+      # (e.g. SDK.zip). Fail fast at the step that actually failed.
       - name: Generate Mac-side artifacts
         # DYLIX_LLD must point at a REAL ld.lld. Homebrew split LLD out of
         # llvm, so resolve it from the separate `lld` formula at run time
@@ -270,7 +332,27 @@ jobs:
           fi
           echo "DYLIX_LLD=$DYLIX_LLD"
           ls -la "$DYLIX_LLD"
-          ./scripts/mac/generate-all.sh || true
+          ./scripts/mac/generate-all.sh
+
+      # Fix K (verification): confirm the SDK bundle the Xcode build is
+      # about to copy into the app actually exists and is complete, so a
+      # missing SDK.zip is caught here with a clear message, not later as
+      # an Xcode resource-copy error.
+      - name: Verify required SDK resources
+        run: |
+          set -euo pipefail
+          test -f build/sdk-bundle/SDK.zip
+          test -f build/sdk-bundle/SDKResource.plist
+          test -f build/sdk-bundle/SDK26Resource.plist
+          python3 - <<'PY'
+          import zipfile
+          path = "build/sdk-bundle/SDK.zip"
+          with zipfile.ZipFile(path) as z:
+              names = set(z.namelist())
+              assert "SDKSettings.plist" in names, "SDK.zip missing SDKSettings.plist"
+              assert "usr/include/stdio.h" in names, "SDK.zip missing usr/include/stdio.h"
+          print("SDK resources verified.")
+          PY
 
       - name: Check FFmpeg/Rclone presence
         run: |
@@ -313,6 +395,10 @@ jobs:
       - name: Package .ipa
         run: |
           APP=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
+            echo "ERROR: no .app was built; refusing to package an empty IPA."
+            exit 1
+          fi
           echo "Built app: $APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
