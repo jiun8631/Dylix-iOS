@@ -430,3 +430,25 @@ diff -ruN a/Views/Settings/DylixPersonaListView.swift b/Views/Settings/DylixPers
      private func select(_ persona: DylixPersona, selected: Bool) {
          if store.matchingMode == "auto" {
              if let error = store.setMatchingMode("manual") { errorMessage = error.localizedDescription; return }
+--- a/Vendor/iSH/vdso/arm64/meson.build
++++ b/Vendor/iSH/vdso/arm64/meson.build
+@@ -21,7 +21,18 @@
+         endif
+     endif
+ 
+-    vdso_compiler = [clang, '-target', 'aarch64-linux-gnu', '-fuse-ld=lld']
++    # The Homebrew LLVM clang on the CI runner rejects the bare
++    # '-fuse-ld=lld' name ("invalid linker name"), so pass the full path
++    # to ld.lld instead. build_ish.py puts an ld.lld symlink on PATH
++    # (build/ish/<platform>/tools/), so find it there; fall back to the
++    # bare name if it is not on PATH (machines where the driver accepts it).
++    lld = find_program('ld.lld', required: false)
++    if lld.found()
++        ld_arg = '-fuse-ld=' + lld.full_path()
++    else
++        ld_arg = '-fuse-ld=lld'
++    endif
++    vdso_compiler = [clang, '-target', 'aarch64-linux-gnu', ld_arg]
+ 
+     vdso = custom_target('vdso-arm64',
+         input: ['vdso.S', 'vdso.c', 'vdso.lds'],
