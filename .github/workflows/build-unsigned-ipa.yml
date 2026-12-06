@@ -1,5 +1,6 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 7 — consolidated fix (approval + tools + skills + compile fixes).
+# Version 8 — consolidated fix (approval + tools + skills + compile fixes)
+# + build-environment fix (DYLIX_LLD / Rust sim target).
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
@@ -62,6 +63,19 @@
 #                 calls it once and the row is inferred on its own.
 #                 Without it the build fails at compile time even with
 #                 fixes A-G applied.
+#        Fix I — Build-environment fix (workflow only, NOT a source
+#                 change, so the patch file is unchanged): the iSH static
+#                 library step (scripts/mac/04-ish-libs.sh -> build_ish.py)
+#                 exits immediately with "Set DYLIX_LLD to LLVM ld.lld"
+#                 when neither DYLIX_LLD nor ld.lld on PATH is found, so
+#                 meson never generates cpu-offsets.h and the Xcode build
+#                 then fails with "'cpu-offsets.h' file not found" in
+#                 iSH/ISHKernel.m. The workflow now installs LLVM via
+#                 Homebrew and sets DYLIX_LLD to its ld.lld before the
+#                 generate step. It also adds the aarch64-apple-ios-sim
+#                 Rust target, which the classdump step needs (it failed
+#                 with "can't find crate for `std` ... target may not be
+#                 installed" without it).
 #      If the fixes are already in your fork's source, the apply step
 #      below detects them and skips the patch instead of failing.
 #   3. In YOUR fork, create this file at:
@@ -185,12 +199,19 @@ jobs:
         run: xcodebuild -version
 
       - name: Install build tools
-        run: brew install meson ninja libarchive zip
+        # llvm is for DYLIX_LLD: build_ish.py needs LLVM's ld.lld (the
+        # guest ELF linker) to cross-compile libish. Without it the iSH
+        # step exits at once and cpu-offsets.h is never generated, so the
+        # Xcode build fails with "'cpu-offsets.h' file not found".
+        run: brew install meson ninja libarchive zip llvm
 
       - name: Install Rust (for the classdump static lib)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios, x86_64-apple-ios, aarch64-apple-darwin
+          # aarch64-apple-ios-sim is needed too: the classdump step builds
+          # the simulator lib as well, and without this target it fails
+          # with "can't find crate for `std`".
+          targets: aarch64-apple-ios, x86_64-apple-ios, aarch64-apple-darwin, aarch64-apple-ios-sim
 
       # Runs MAC-GENERATED.md steps 1-4 and 6-8 (toolchain, rootfs,
       # iSH headers, iSH libs, classdump, libgit2, SDK bundle).
@@ -200,6 +221,12 @@ jobs:
       # non-zero; this step is allowed to "fail" without stopping the job,
       # and the real verdict comes from the xcodebuild step below.
       - name: Generate Mac-side artifacts
+        # DYLIX_LLD must point at LLVM's ld.lld (Homebrew llvm is keg-only,
+        # so its bin dir is not on PATH by default). Without it build_ish.py
+        # exits at once, meson never generates cpu-offsets.h, and the Xcode
+        # build fails with "'cpu-offsets.h' file not found".
+        env:
+          DYLIX_LLD: /opt/homebrew/opt/llvm/bin/ld.lld
         run: ./scripts/mac/generate-all.sh || true
 
       - name: Check FFmpeg/Rclone presence
