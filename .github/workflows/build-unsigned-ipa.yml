@@ -1,11 +1,11 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 6 — consolidated fix (approval + tools + skills + compile fixes).
+# Version 7 — consolidated fix (approval + tools + skills + compile fixes).
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
 #   2. In YOUR fork, upload the patch file dylix-ios-fix-all.patch to
 #      the repo ROOT (Add file -> Upload files). This one patch carries
-#      ALL SEVEN fixes (it applies against base commit a6c2189 = 1.0.1):
+#      ALL EIGHT fixes (it applies against base commit a6c2189 = 1.0.1):
 #        Fix A — Approval: plans + proposals + seen persist to plans.json
 #                 (TFAIToolbox.m). Without it every build approval fails
 #                 with "批准范围已变化或并非本地生成".
@@ -50,6 +50,18 @@
 #                 computed as lets (pinTitle / pinIcon) before the row and
 #                 the Label just uses them. Without it the build fails at
 #                 compile time even with fixes A-F applied.
+#        Fix H — Compile fix (pre-existing, NOT caused by fixes A-D):
+#                 DylixPersonaListView.swift has a THIRD type-check
+#                 timeout in the same list, now on the line that Fix F
+#                 itself split (effective?.id == persona.id). Splitting
+#                 single lines was not enough: the whole row (RowCard +
+#                 modifiers + two swipeActions) written directly inside
+#                 ForEach forces the compiler to infer the entire List
+#                 at once. The row is now extracted into its own
+#                 @ViewBuilder method personaRow(for:), so ForEach only
+#                 calls it once and the row is inferred on its own.
+#                 Without it the build fails at compile time even with
+#                 fixes A-G applied.
 #      If the fixes are already in your fork's source, the apply step
 #      below detects them and skips the patch instead of failing.
 #   3. In YOUR fork, create this file at:
@@ -137,14 +149,21 @@ jobs:
           else
             echo "Fix G not present; will apply the patch below."
           fi
+          echo "--- Fix H: PersonaListView row extracted to personaRow(for:) ---"
+          if grep -F -q 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift; then
+            echo "Fix H already present in the source."
+          else
+            echo "Fix H not present; will apply the patch below."
+          fi
           if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m \
              && grep -q fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift \
              && grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift \
              && grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj \
              && grep -F -q 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift \
              && grep -F -q 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift \
-             && grep -F -q 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift; then
-            echo "All seven fixes already present. Skipping patch."
+             && grep -F -q 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift \
+             && grep -F -q 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift; then
+            echo "All eight fixes already present. Skipping patch."
           elif git apply --check dylix-ios-fix-all.patch; then
             git apply dylix-ios-fix-all.patch
             echo "Consolidated patch applied."
@@ -152,7 +171,7 @@ jobs:
             echo "ERROR: patch does not apply and the fixes are not all present. The upstream repo has probably moved past the base commit (a6c2189). Ask for an updated patch."
             exit 1
           fi
-          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1, E=4, F=1, G=1) ---"
+          echo "--- Verification (expect: A=7, B>=1, C>=1, D>=1, E=4, F=1, G=1, H=1) ---"
           echo -n "Fix A savePlansAndProposals: "; grep -c savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m
           echo -n "Fix B fillDynamicAvailability: "; grep -c fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift
           echo -n "Fix C selectedBinaryInputsProvider: "; grep -c selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift
@@ -160,6 +179,7 @@ jobs:
           echo -n "Fix E result type annotation: "; grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift
           echo -n "Fix F isEffective split: "; grep -F -c 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift
           echo -n "Fix G pinTitle split: "; grep -F -c 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift
+          echo -n "Fix H personaRow method: "; grep -F -c 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift
 
       - name: Show Xcode version
         run: xcodebuild -version
