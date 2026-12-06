@@ -1,6 +1,7 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 9 — consolidated fix (approval + tools + skills + compile fixes)
-# + build-environment fix (DYLIX_LLD / Rust sim target) + VDSO linker fix.
+# Version 10 — consolidated fix (approval + tools + skills + compile fixes)
+# + build-environment fix (DYLIX_LLD / Rust sim target / separate lld)
+# + VDSO linker fix.
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
@@ -64,18 +65,28 @@
 #                 Without it the build fails at compile time even with
 #                 fixes A-G applied.
 #        Fix I — Build-environment fix (workflow only, NOT a source
-#                 change, so the patch file is unchanged): the iSH static
-#                 library step (scripts/mac/04-ish-libs.sh -> build_ish.py)
-#                 exits immediately with "Set DYLIX_LLD to LLVM ld.lld"
-#                 when neither DYLIX_LLD nor ld.lld on PATH is found, so
-#                 meson never generates cpu-offsets.h and the Xcode build
-#                 then fails with "'cpu-offsets.h' file not found" in
-#                 iSH/ISHKernel.m. The workflow now installs LLVM via
-#                 Homebrew and sets DYLIX_LLD to its ld.lld before the
-#                 generate step. It also adds the aarch64-apple-ios-sim
-#                 Rust target, which the classdump step needs (it failed
-#                 with "can't find crate for `std` ... target may not be
-#                 installed" without it).
+#                 change): the iSH static library step
+#                 (scripts/mac/04-ish-libs.sh -> build_ish.py) exits
+#                 immediately with "Set DYLIX_LLD to LLVM ld.lld" when
+#                 neither DYLIX_LLD nor ld.lld on PATH is found, so meson
+#                 never generates cpu-offsets.h and the Xcode build then
+#                 fails with "'cpu-offsets.h' file not found" in
+#                 iSH/ISHKernel.m. The workflow installs LLVM and sets
+#                 DYLIX_LLD before the generate step. It also adds the
+#                 aarch64-apple-ios-sim Rust target, which the classdump
+#                 step needs (it failed with "can't find crate for `std`
+#                 ... target may not be installed" without it).
+#                 IMPORTANT (2026-12-06): Homebrew split LLD out of the
+#                 llvm formula — `brew install llvm` alone does NOT
+#                 provide ld.lld any more ("LLD and LLDB are now provided
+#                 in separate formulae: brew install lld"). So the
+#                 workflow also installs the separate `lld` formula, and
+#                 DYLIX_LLD is resolved at run time from it
+#                 (`$(brew --prefix lld)/bin/ld.lld`, falling back to the
+#                 llvm path). Pointing DYLIX_LLD at the old llvm path
+#                 leaves a dangling symlink, meson reports
+#                 "Program ld.lld found: NO", Fix J falls back to the
+#                 bare `-fuse-ld=lld`, and the VDSO build fails again.
 #        Fix J — VDSO linker fix (vendored iSH source, patch v5): the
 #                 iSH build now runs, but its first ninja step (the VDSO
 #                 ELF) fails with "clang: error: invalid linker name in
@@ -221,11 +232,14 @@ jobs:
         run: xcodebuild -version
 
       - name: Install build tools
-        # llvm is for DYLIX_LLD: build_ish.py needs LLVM's ld.lld (the
-        # guest ELF linker) to cross-compile libish. Without it the iSH
-        # step exits at once and cpu-offsets.h is never generated, so the
-        # Xcode build fails with "'cpu-offsets.h' file not found".
-        run: brew install meson ninja libarchive zip llvm
+        # llvm is for the VDSO cross-compiler (clang); lld is for DYLIX_LLD:
+        # build_ish.py needs LLVM's ld.lld (the guest ELF linker) to
+        # cross-compile libish. Homebrew split LLD out of the llvm formula,
+        # so `brew install llvm` alone does NOT provide ld.lld any more —
+        # the separate `lld` formula is required. Without a real ld.lld,
+        # cpu-offsets.h is never generated and the Xcode build fails with
+        # "'cpu-offsets.h' file not found".
+        run: brew install meson ninja libarchive zip llvm lld
 
       - name: Install Rust (for the classdump static lib)
         uses: dtolnay/rust-toolchain@stable
@@ -243,13 +257,20 @@ jobs:
       # non-zero; this step is allowed to "fail" without stopping the job,
       # and the real verdict comes from the xcodebuild step below.
       - name: Generate Mac-side artifacts
-        # DYLIX_LLD must point at LLVM's ld.lld (Homebrew llvm is keg-only,
-        # so its bin dir is not on PATH by default). Without it build_ish.py
-        # exits at once, meson never generates cpu-offsets.h, and the Xcode
-        # build fails with "'cpu-offsets.h' file not found".
-        env:
-          DYLIX_LLD: /opt/homebrew/opt/llvm/bin/ld.lld
-        run: ./scripts/mac/generate-all.sh || true
+        # DYLIX_LLD must point at a REAL ld.lld. Homebrew split LLD out of
+        # llvm, so resolve it from the separate `lld` formula at run time
+        # (falling back to the llvm path on older Homebrew). Pointing it at
+        # a path that does not exist leaves a dangling symlink, meson
+        # reports "Program ld.lld found: NO", and the VDSO build fails.
+        run: |
+          if [ -x "$(brew --prefix lld)/bin/ld.lld" ]; then
+            export DYLIX_LLD="$(brew --prefix lld)/bin/ld.lld"
+          else
+            export DYLIX_LLD="$(brew --prefix llvm)/bin/ld.lld"
+          fi
+          echo "DYLIX_LLD=$DYLIX_LLD"
+          ls -la "$DYLIX_LLD"
+          ./scripts/mac/generate-all.sh || true
 
       - name: Check FFmpeg/Rclone presence
         run: |
