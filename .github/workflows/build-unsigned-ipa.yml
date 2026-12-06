@@ -1,13 +1,14 @@
 # Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 12 — consolidated fix (approval + tools + skills + compile fixes)
+# Version 14 — session-scoped approval fix (approval + tools + skills + compile fixes)
 # + build-environment fixes (DYLIX_LLD / Rust sim target / separate lld /
-# iOS 16.4 SDK / stale toolchain) + VDSO linker fix + approval compare fix.
+# iOS 16.4 SDK / stale toolchain) + VDSO linker fix + approval compare
+# fix + session-scoped plan storage and ownership checks.
 #
 # HOW TO USE (see the chat message for the full foolproof steps):
 #   1. Fork yangokok886/Dylix-iOS on GitHub (if you have not already).
-#   2. In YOUR fork, upload the patch file dylix-ios-fix-all.patch to
+#   2. In YOUR fork, upload the patch file dylix-ios-fix-all-v2.patch to
 #      the repo ROOT (Add file -> Upload files). This one patch carries
-#      ALL EIGHT fixes (it applies against base commit a6c2189 = 1.0.1):
+#      all listed source and session-safety fixes (against base a6c2189):
 #        Fix A — Approval: plans + proposals + seen persist to plans.json
 #                 (TFAIToolbox.m). Without it every build approval fails
 #                 with "批准范围已变化或并非本地生成".
@@ -25,6 +26,13 @@
 #                 is immune to serialization formatting but still rejects
 #                 a genuinely changed plan. The 600 s expiry and the
 #                 plan-consumed-on-execution rules are unchanged.
+#        Fix A3 — Session-scoped approval storage (TFAIToolbox.m, v2):
+#                 plans.json remains only under the exact
+#                 .../Tools/<projectHash>/<sessionHash>/ directory.
+#                 validatePlan checks both projectID and sessionID ownership;
+#                 a plan from another session is rejected. The backend now
+#                 requires callers to pass a real sessionID, so a broad
+#                 project-level fallback is unnecessary and unsafe.
 #        Fix B — Main-chat tool availability: DylixToolContextProvider
 #                 now fills reverseToolsAvailable / developerToolsAvailable
 #                 (from TFAIISHRuntime), binaryIDs / ipaIDs / headerIDs /
@@ -150,7 +158,7 @@
 #      below detects them and skips the patch instead of failing.
 #   3. In YOUR fork, create this file at:
 #        .github/workflows/build-unsigned-ipa.yml
-#      (paste this whole file there, replacing the old v3 if present).
+#      (paste this whole file there, replacing any prior copy if present).
 #   4. GitHub repo page -> Actions tab -> "Build unsigned IPA" ->
 #      "Run workflow" -> Run workflow.
 #   5. When it finishes, download the "Dylix-unsigned-ipa" artifact,
@@ -204,19 +212,22 @@ jobs:
             echo "Fix B not present; will apply the patch below."
           fi
           echo "--- Fix C: backend selected-input providers ---"
-          if grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift; then
+          if grep -F -q 'backend.selectedBinaryInputsProvider =' Agent/Dylix/DylixSessionBinding.swift \
+             && grep -F -q 'backend.selectedClassDumpInputsProvider =' Agent/Dylix/DylixSessionBinding.swift \
+             && grep -F -q 'backend.selectedClassDumpJobsProvider =' Agent/Dylix/DylixSessionBinding.swift; then
             echo "Fix C already present in the source."
           else
             echo "Fix C not present; will apply the patch below."
           fi
           echo "--- Fix D: skills bundled in the Xcode project ---"
-          if grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj; then
+          if grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj \
+             && grep -F -q 'AgentSkills in Resources' Dylix.xcodeproj/project.pbxproj; then
             echo "Fix D already present in the source."
           else
             echo "Fix D not present; will apply the patch below."
           fi
           echo "--- Fix E: Task.detached result type annotation ---"
-          if grep -F -q 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift; then
+          if test "$(grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift)" -ge 4; then
             echo "Fix E already present in the source."
           else
             echo "Fix E not present; will apply the patch below."
@@ -246,29 +257,43 @@ jobs:
             echo "Fix J not present; will apply the patch below."
           fi
           if grep -q savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m \
+             && grep -F -q '批准记录不属于当前项目或会话' DylixAI/ObjC/Tools/TFAIToolbox.m \
+             && ! grep -q savedPlansP DylixAI/ObjC/Tools/TFAIToolbox.m \
+             && grep -F -q 'func makeBackend(sessionID: String)' Agent/Dylix/DylixSessionBinding.swift \
+             && grep -F -q 'removeState(for: id)' Agent/Chat/ChatStore+SessionDeletion.swift \
              && grep -q fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift \
-             && grep -q selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift \
+             && grep -F -q 'backend.selectedBinaryInputsProvider =' Agent/Dylix/DylixSessionBinding.swift \
+             && grep -F -q 'backend.selectedClassDumpInputsProvider =' Agent/Dylix/DylixSessionBinding.swift \
+             && grep -F -q 'backend.selectedClassDumpJobsProvider =' Agent/Dylix/DylixSessionBinding.swift \
              && grep -q "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj \
-             && grep -F -q 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift \
+             && grep -F -q 'AgentSkills in Resources' Dylix.xcodeproj/project.pbxproj \
+             && test "$(grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift)" -ge 4 \
              && grep -F -q 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift \
              && grep -F -q 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift \
              && grep -F -q 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift \
              && grep -F -q "find_program('ld.lld'" Vendor/iSH/vdso/arm64/meson.build; then
-            echo "All nine fixes already present. Skipping patch."
-          elif git apply --check dylix-ios-fix-all.patch; then
-            git apply dylix-ios-fix-all.patch
-            echo "Consolidated patch applied."
+            echo "All v2 source fixes already present. Skipping patch."
+          elif test -f dylix-ios-fix-all-v2.patch && git apply --check dylix-ios-fix-all-v2.patch; then
+            git apply dylix-ios-fix-all-v2.patch
+            echo "Consolidated v2 patch applied."
           else
             echo "ERROR: patch does not apply and the fixes are not all present. The upstream repo has probably moved past the base commit (a6c2189). Ask for an updated patch."
             exit 1
           fi
-          echo "--- Verification (expect: A=7, A2=1, B>=1, C>=1, D>=1, E=4, F=1, G=1, H=1, J=1) ---"
+          echo "--- Verification (source markers; runtime behavior still needs tests) ---"
           echo -n "Fix A savePlansAndProposals: "; grep -c savePlansAndProposals DylixAI/ObjC/Tools/TFAIToolbox.m
           echo -n "Fix A2 isEqualToDictionary: "; grep -c isEqualToDictionary DylixAI/ObjC/Tools/TFAIToolbox.m
+          echo -n "Fix A3 session ownership guard: "; grep -F -c '批准记录不属于当前项目或会话' DylixAI/ObjC/Tools/TFAIToolbox.m
+          if grep -q savedPlansP DylixAI/ObjC/Tools/TFAIToolbox.m; then echo "ERROR: unsafe project-level plan fallback remains"; exit 1; else echo "No project-level plan fallback: yes"; fi
+          echo -n "Required makeBackend sessionID: "; grep -F -c 'func makeBackend(sessionID: String)' Agent/Dylix/DylixSessionBinding.swift
+          echo -n "Router state cleanup: "; grep -F -c 'removeState(for: id)' Agent/Chat/ChatStore+SessionDeletion.swift
           echo -n "Fix B fillDynamicAvailability: "; grep -c fillDynamicAvailability Agent/Dylix/DylixToolDefinitions.swift
-          echo -n "Fix C selectedBinaryInputsProvider: "; grep -c selectedBinaryInputsProvider Agent/Dylix/DylixSessionBinding.swift
+          echo -n "Fix C selectedBinaryInputsProvider: "; grep -F -c 'backend.selectedBinaryInputsProvider =' Agent/Dylix/DylixSessionBinding.swift
+          echo -n "Fix C selectedClassDumpInputsProvider: "; grep -F -c 'backend.selectedClassDumpInputsProvider =' Agent/Dylix/DylixSessionBinding.swift
+          echo -n "Fix C selectedClassDumpJobsProvider: "; grep -F -c 'backend.selectedClassDumpJobsProvider =' Agent/Dylix/DylixSessionBinding.swift
           echo -n "Fix D AgentSkills in pbxproj: "; grep -c "DylixResources/AgentSkills" Dylix.xcodeproj/project.pbxproj
-          echo -n "Fix E result type annotation: "; grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift
+          echo -n "Fix D AgentSkills Resources phase: "; grep -F -c 'AgentSkills in Resources' Dylix.xcodeproj/project.pbxproj
+          echo -n "Fix E result type annotation (expect 4): "; grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift
           echo -n "Fix F isEffective split: "; grep -F -c 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift
           echo -n "Fix G pinTitle split: "; grep -F -c 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift
           echo -n "Fix H personaRow method: "; grep -F -c 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift
@@ -418,6 +443,26 @@ jobs:
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -r Dylix-unsigned.ipa Payload
+
+      - name: Verify bundled AgentSkills in IPA
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          required = [
+              "arm64-disassembly", "crash-triage", "deb-packaging",
+              "flex-hook-evidence", "ghidra-decompilation", "hook-template",
+              "linux-agent-workflow", "macho-analysis", "obfuscation-triage",
+              "theos-logos", "tool-routing",
+          ]
+          with zipfile.ZipFile("Dylix-unsigned.ipa") as ipa:
+              names = ipa.namelist()
+          missing = [skill for skill in required if not any(
+              name.endswith(f"/AgentSkills/{skill}/SKILL.md") for name in names
+          )]
+          if missing:
+              raise SystemExit("IPA is missing AgentSkills: " + ", ".join(missing))
+          print(f"Verified {len(required)} bundled AgentSkills.")
+          PY
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
