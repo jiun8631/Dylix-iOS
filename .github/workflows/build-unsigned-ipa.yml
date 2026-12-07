@@ -165,21 +165,42 @@ jobs:
             save('canonical-trees.json', trees)
             print('Canonical patch stack verified; runtime patch present:', data['runtime_patch_present'])
 
+        def read_sdk_manifest(path):
+            try:
+                manifest = plistlib.loads(path.read_bytes())
+            except (plistlib.InvalidFileException, ValueError) as exc:
+                raise RuntimeError(f'Invalid SDK manifest plist: {path}') from exc
+            require(isinstance(manifest, dict), f'SDK manifest must be a dictionary: {path}')
+            return manifest
+
         def verify_resources(app):
-            expected = {}
-            for name in ('SDK.zip','SDKResource.plist','SDK26Resource.plist'):
-                expected[name] = ROOT/'build/sdk-bundle'/name
+            sdk_manifests = ('SDKResource.plist', 'SDK26Resource.plist')
+            expected = {name: ROOT/'build/sdk-bundle'/name for name in ('SDK.zip', *sdk_manifests)}
             expected['alpine-rootfs-3.21.0.zip'] = ROOT/'Resources/alpine-rootfs-3.21.0.zip'
             for p in (ROOT/'DylixResources/AgentSkills').rglob('*'):
                 if p.is_file(): expected['AgentSkills/'+p.relative_to(ROOT/'DylixResources/AgentSkills').as_posix()] = p
             require(sum(n.endswith('/SKILL.md') for n in expected) >= 11, 'Expected at least 11 source skill definitions')
             hashes = {}
+            manifests = {}
             for rel, src in expected.items():
                 dest = app/rel
                 require(src.is_file() and src.stat().st_size > 0, 'Missing generated/source resource '+str(src))
-                require(dest.is_file() and sha(dest) == sha(src), 'Missing or different built resource '+rel)
-                hashes[rel] = sha(dest)
-            manifest = plistlib.loads((app/'SDKResource.plist').read_bytes())
+                require(dest.is_file() and dest.stat().st_size > 0, 'Missing/empty built resource '+rel)
+                digest = sha(dest)
+                if rel in sdk_manifests:
+                    # Xcode CopyPlistFile converts XML to binary1. Compare every
+                    # plist key/value and type, not the serialized source bytes.
+                    generated = read_sdk_manifest(src)
+                    built = read_sdk_manifest(dest)
+                    require(plistlib.dumps(generated, fmt=plistlib.FMT_BINARY, sort_keys=True) ==
+                            plistlib.dumps(built, fmt=plistlib.FMT_BINARY, sort_keys=True),
+                            'Different built SDK manifest content '+rel)
+                    manifests[rel] = built
+                else:
+                    require(digest == sha(src), 'Different built resource bytes '+rel)
+                # The IPA must still contain the exact bytes from the verified .app.
+                hashes[rel] = digest
+            manifest = manifests['SDKResource.plist']
             require(manifest.get('version') == '16.4' and manifest.get('sha256') == hashes['SDK.zip'], 'SDK manifest/hash mismatch')
             with zipfile.ZipFile(app/'SDK.zip') as z:
                 require(z.testzip() is None, 'SDK ZIP CRC failure')
