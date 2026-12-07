@@ -1,497 +1,393 @@
-# Build Dylix-iOS as an UNSIGNED .ipa (no Apple Developer account needed)
-# Version 18 — uploadable patch ZIP with safe auto-detection and apply
-# limited to one session and project; also includes existing build fixes
-# (approval + tools + skills + compile fixes + iOS build environment).
-#
-# HOW TO USE (upload from GitHub on iPhone; no local git command needed):
-#   1. Upload `dylix-ios-upload-package.zip` to the repository ROOT. Keep it
-#      zipped. It contains the v2 fix patch and the project-edit authorization
-#      patch, which already includes the earlier v2 follow-up changes.
-#   2. Upload this workflow as `.github/workflows/build-unsigned-ipa.yml`,
-#      replacing the existing workflow file, then commit both uploads.
-#   3. Open Actions -> "Build unsigned IPA" -> "Run workflow". The workflow
-#      unpacks the ZIP, skips a patch only when all its completion markers are
-#      present, otherwise runs `git apply --check` before applying it. Partial
-#      changes or unknown conflicts stop the job; it never force-applies.
-#   4. When the run finishes, download the "Dylix-unsigned-ipa" artifact,
-#      unzip it, and install the .ipa with SideStore.
-#
-# SOURCE FIXES IN THE UPLOAD PACKAGE:
-#        Fix A — Approval: plans + proposals + seen persist to plans.json
-#                 (TFAIToolbox.m). Without it every build approval fails
-#                 with "批准范围已变化或并非本地生成".
-#        Fix A2 — Approval compare (TFAIToolbox.m, patch v6): validatePlan
-#                 used to compare the stored plan and the approved plan by
-#                 serializing both to JSON bytes and requiring them to be
-#                 identical. But the approved plan travels through Swift's
-#                 JSONSerialization (planJSON string) while the stored plan
-#                 travels through ObjC's NSJSONSerialization (plans.json),
-#                 and the two can format the same number (notably the
-#                 `expires` double) differently, so the bytes differ even
-#                 though the plan is unchanged — approval still fails.
-#                 validatePlan now compares the two plans structurally
-#                 (`isEqualToDictionary:`: same keys, equal values), which
-#                 is immune to serialization formatting but still rejects
-#                 a genuinely changed plan. The 600 s expiry and the
-#                 plan-consumed-on-execution rules are unchanged.
-#        Fix A3 — Session-scoped approval storage (TFAIToolbox.m, v2):
-#                 plans.json remains only under the exact
-#                 .../Tools/<projectHash>/<sessionHash>/ directory.
-#                 validatePlan checks both projectID and sessionID ownership;
-#                 a plan from another session is rejected. The backend now
-#                 requires callers to pass a real sessionID, so a broad
-#                 project-level fallback is unnecessary and unsafe.
-#        Fix B — Main-chat tool availability: DylixToolContextProvider
-#                 now fills reverseToolsAvailable / developerToolsAvailable
-#                 (from TFAIISHRuntime), binaryIDs / ipaIDs / headerIDs /
-#                 skillIDs (from TFAIToolContext, same function the ObjC
-#                 runtime uses), and FLEX availability (from DXFlexBridge).
-#                 Without it sandbox_reverse / sandbox_install_tools /
-#                 agent_skill_read / flex_* never appear in the main chat.
-#        Fix C — Backend "selected inputs": DylixSessionBinding.makeBackend
-#                 now injects selectedBinaryInputsProvider /
-#                 selectedClassDumpInputsProvider / selectedClassDumpJobsProvider
-#                 (from TFAIToolContext). Without it binary_inspect /
-#                 sandbox_reverse / classdump_* always report "请先附加".
-#        Fix D — Skills bundling: DylixResources/AgentSkills is added to
-#                 the Xcode project, so the 11 Dylix skills are inside the
-#                 .ipa (previously the source had them but the built app
-#                 did not, so agent_skill_read had nothing to read).
-#        Fix E — Compile fix (pre-existing, NOT caused by fixes A-D):
-#                 DylixObjCToolBackend.swift has 4 places where a
-#                 Task.detached closure calls dylixCResult and the compiler
-#                 infers the result as () instead of the dictionary, so
-#                 jsonString(of:) fails with "cannot convert value of type
-#                 '()' to expected argument type '[AnyHashable : Any]'".
-#                 Each site now has an explicit
-#                 "let result: [AnyHashable: Any]?" annotation so the
-#                 inference works. Without it the build fails at compile
-#                 time even with fixes A-D applied.
-#        Fix F — Compile fix (pre-existing, NOT caused by fixes A-D):
-#                 DylixPersonaListView.swift:108 has one compound
-#                 expression the compiler cannot type-check in reasonable
-#                 time ("unable to type-check this expression in reasonable
-#                 time"). It is split into two simple lets. Without it the
-#                 build fails at compile time even with fixes A-D applied.
-#        Fix G — Compile fix (pre-existing, NOT caused by fixes A-D):
-#                 DylixPersonaListView.swift has a SECOND type-check
-#                 timeout in the same list: the pin Button's Label puts
-#                 two ternary expressions inside it ("取消置顶"/"置顶" and
-#                 "pin.slash"/"pin.fill"), which the compiler also cannot
-#                 type-check in reasonable time. The two values are now
-#                 computed as lets (pinTitle / pinIcon) before the row and
-#                 the Label just uses them. Without it the build fails at
-#                 compile time even with fixes A-F applied.
-#        Fix H — Compile fix (pre-existing, NOT caused by fixes A-D):
-#                 DylixPersonaListView.swift has a THIRD type-check
-#                 timeout in the same list, now on the line that Fix F
-#                 itself split (effective?.id == persona.id). Splitting
-#                 single lines was not enough: the whole row (RowCard +
-#                 modifiers + two swipeActions) written directly inside
-#                 ForEach forces the compiler to infer the entire List
-#                 at once. The row is now extracted into its own
-#                 @ViewBuilder method personaRow(for:), so ForEach only
-#                 calls it once and the row is inferred on its own.
-#                 Without it the build fails at compile time even with
-#                 fixes A-G applied.
-#        Fix I — Build-environment fix (workflow only, NOT a source
-#                 change): the iSH static library step
-#                 (scripts/mac/04-ish-libs.sh -> build_ish.py) exits
-#                 immediately with "Set DYLIX_LLD to LLVM ld.lld" when
-#                 neither DYLIX_LLD nor ld.lld on PATH is found, so meson
-#                 never generates cpu-offsets.h and the Xcode build then
-#                 fails with "'cpu-offsets.h' file not found" in
-#                 iSH/ISHKernel.m. The workflow installs LLVM and sets
-#                 DYLIX_LLD before the generate step. It also adds the
-#                 aarch64-apple-ios-sim Rust target, which the classdump
-#                 step needs (it failed with "can't find crate for `std`
-#                 ... target may not be installed" without it).
-#                 IMPORTANT (2026-12-06): Homebrew split LLD out of the
-#                 llvm formula — `brew install llvm` alone does NOT
-#                 provide ld.lld any more ("LLD and LLDB are now provided
-#                 in separate formulae: brew install lld"). So the
-#                 workflow also installs the separate `lld` formula, and
-#                 DYLIX_LLD is resolved at run time from it
-#                 (`$(brew --prefix lld)/bin/ld.lld`, falling back to the
-#                 llvm path). Pointing DYLIX_LLD at the old llvm path
-#                 leaves a dangling symlink, meson reports
-#                 "Program ld.lld found: NO", Fix J falls back to the
-#                 bare `-fuse-ld=lld`, and the VDSO build fails again.
-#        Fix J — VDSO linker fix (vendored iSH source, patch v5): the
-#                 iSH build now runs, but its first ninja step (the VDSO
-#                 ELF) fails with "clang: error: invalid linker name in
-#                 argument '-fuse-ld=lld'" — the Homebrew LLVM clang on
-#                 the runner rejects the bare name `lld`. The compile
-#                 check (check-cc-arm64.sh) only does `-c`, so it never
-#                 catches this. Vendor/iSH/vdso/arm64/meson.build now
-#                 finds ld.lld on PATH (build_ish.py puts an ld.lld
-#                 symlink there) and passes its full path
-#                 (`-fuse-ld=<full path>`), which clang accepts; it falls
-#                 back to the bare `-fuse-ld=lld` when ld.lld is not on
-#                 PATH. Without it libish.a / libish_emu.a are never
-#                 built and the Xcode link fails with
-#                 "ld: library 'ish_emu' not found".
-#        Fix K — iOS 16.4 SDK (workflow only): the Xcode build fails with
-#                 `error: The file "SDK.zip" couldn't be opened because
-#                 there is no such file`, because step 8 (08-sdk.sh) cannot
-#                 run: `DylixResources/SDK/SDKSettings.plist` is missing.
-#                 The SDK is gitignored ("Locally supplied Apple SDK (not
-#                 redistributed with this source tree)") and is NOT in the
-#                 repo, so the workflow must fetch it. It sparse-checkouts
-#                 iPhoneOS16.4.sdk from xybp888/iOS-SDKs (verified:
-#                 SDKSettings.plist Version 16.4, usr/include/stdio.h
-#                 present — exactly what 08-sdk.sh requires) and places
-#                 it at DylixResources/SDK/ before the generate step.
-#                 Apple does not distribute a standalone iOS SDK; the
-#                 theos/sdks repo has no 16.4 (it jumps 15.6 -> 16.5), so
-#                 xybp888/iOS-SDKs is the source. The workflow also drops
-#                 the `|| true` after generate-all.sh so a failed generate
-#                 step stops the job immediately instead of surfacing
-#                 later as a confusing Xcode error, and adds a
-#                 "Verify required SDK resources" step that checks
-#                 SDK.zip / SDKResource.plist / SDK26Resource.plist exist
-#                 and that SDK.zip contains SDKSettings.plist and
-#                 usr/include/stdio.h.
-#        Fix L — stale toolchain xcframework (workflow only): step 1
-#                 fails with "Existing dependency differs; move it aside
-#                 before retrying: Vendor/ios_system.xcframework" because
-#                 the vendored ios_system.xcframework does not match the
-#                 hashes in scripts/dependencies.lock.json, and
-#                 fetch_toolchain.py refuses to overwrite it. The workflow
-#                 now removes the vendored toolchain xcframeworks
-#                 (clang, ios_system, libLLVM, lld, perl) before the
-#                 generate step, so fetch_toolchain.py installs fresh ones
-#                 from the Dylix-toolchain-v1.tar.gz it downloads.
-#        Fix M — Swift compile fixes in the integrated authorization patch:
-#                 ObjC NSError** methods import as throwing Swift calls, so
-#                 configurePreset must use `try` without an `error:` argument;
-#                 `isReadOnly` must be module-visible for the toolbar extensions
-#                 in separate files. Completion markers require both fixes.
-#        Fix N — Objective-C compile fix in AIPolicy.m: the authorization patch
-#                 had rewritten three NSArray membership calls using Swift-like
-#                 `.containsObject(value)` syntax. Objective-C requires the
-#                 message form `[array containsObject:value]`; the invalid form
-#                 caused one cascading parser error and three direct errors.
-#                 The upload patch now uses valid message sends, and the
-#                 completion marker rejects the old dot-syntax regression.
-#      The workflow tests the actual source state independently for each
-#      patch. A complete patch already present is skipped. If not complete,
-#      it is applied only when `git apply --check` succeeds; a partial patch,
-#      moved source, or other conflict fails closed for review.
-#
-#   Workflow file destination in your fork:
-#     .github/workflows/build-unsigned-ipa.yml
-#   Then run it from the repository's Actions tab.
-#
-# NOTES (read before you run it):
-# - The 8 FFmpeg/Rclone xcframeworks ARE already vendored in this repo
-#   (Vendor/FFmpeg/: FFmpeg, Rclone, libavcodec, libavfilter, libavformat,
-#   libavutil, libswresample, libswscale). No Mac build of FFmpeg is needed.
-# - The vendored toolchain xcframeworks (Vendor/*.xcframework) declare a
-#   DebugSymbolsPath (dSYMs) in their Info.plist, but the dSYMs folders
-#   were never shipped in the repo/tarball. Xcode fails the build with
-#   "Missing path .../dSYMs from XCFramework ... as defined by
-#   'DebugSymbolsPath'". The workflow strips those references before
-#   building (dSYMs are only debug symbols; removing the reference does
-#   not change the built app).
-# - The generate step downloads an 82 MB toolchain and compiles iSH
-#   libraries; expect the whole run to take a long time (30-90 min).
-# - The produced .ipa is UNSIGNED. It cannot be installed directly on
-#   a stock iPhone; sign it with SideStore/AltStore (free personal
-#   certificate, 7-day validity, same as any sideloaded app).
-# - This workflow has NOT been run end-to-end here (no Mac in this
-#   environment). If it fails, read the failing step's log first and
-#   report the exact error; do not assume which part broke.
-
+# Upload only this file to .github/workflows/build-unsigned-ipa.yml and the
+# root dylix-ios-upload-package.zip. No extra repository script is needed.
+# ZIP: the two original patches, optionally dylix-ios-runtime-integration.patch.
+# Fixed base: a6c2189d937b0eaa7b7c7b8b62f152c666b1f0f2; touched-file changes
+# outside an exact patch prefix fail closed; unrelated customizations are kept
+# and recorded as unverified. Applied overlapping prefixes are reverse-checked.
+# Retains macos-26/LLVM+LLD/Rust/SDK generation from the supplied workflow.
+# NO signing, developer credentials, automatic install, push, or Actions dispatch.
+# A built IPA is NOT proof of tool/runtime correctness. Even the third patch
+# only supplies source integration; device tests and later user signing are needed.
+# SDK upstream commit and tool versions are recorded, not pinned/reproducible.
 name: Build unsigned IPA
-
-on:
-  workflow_dispatch:
-
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
 jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 360
     steps:
-      - name: Check out fork
-        uses: actions/checkout@v4
+    - name: Check out exact dispatch revision
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify baseline and ordered patch stack
+      run: |
+        set -euo pipefail
+        export DYLIX_AUDIT="$RUNNER_TEMP/dylix-audit"
+        echo "DYLIX_AUDIT=$DYLIX_AUDIT" >> "$GITHUB_ENV"
+        mkdir -p "$DYLIX_AUDIT"
+        cat > "$RUNNER_TEMP/dylix-audit-helper.py" <<'PY'
+        #!/usr/bin/env python3
+        """Embedded by the workflow; no repository script upload is required."""
+        import hashlib, json, os, pathlib, plistlib, shutil, stat, subprocess, sys, tempfile, zipfile
+        P = pathlib.Path
+        ROOT = P.cwd()
+        AUDIT = P(os.environ.get('DYLIX_AUDIT', str(ROOT / 'build-audit')))
+        AUDIT.mkdir(parents=True, exist_ok=True)
+        PATCHES = ['dylix-ios-fix-all-v2.patch', 'dylix-ios-project-edit-authorization.patch']
+        RUNTIME = 'dylix-ios-runtime-integration.patch'
+        def run(*args, env=None):
+            p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            if p.returncode:
+                raise RuntimeError(f'{args!r}: {p.stderr.decode(errors="replace")}')
+            return p.stdout
+        def sha(p):
+            h = hashlib.sha256()
+            with P(p).open('rb') as f:
+                for b in iter(lambda: f.read(1024*1024), b''): h.update(b)
+            return h.hexdigest()
+        def save(name, value):
+            (AUDIT / name).write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n')
+        def load(): return json.loads((AUDIT / 'provenance.json').read_text())
+        def require(ok, message):
+            if not ok: raise RuntimeError(message)
+        def patch(base):
+            bundle = ROOT / 'dylix-ios-upload-package.zip'
+            out = P(tempfile.mkdtemp(prefix='dylix-patches-'))
+            data = {'baseline': base, 'checkout': run('git','rev-parse','HEAD').decode().strip(),
+                    'bundle_sha256': sha(bundle), 'patches': [], 'runtime_patch_present': False,
+                    'runtime_verified': False, 'signing_performed': False,
+                    'run': {k: os.environ.get(k) for k in ('GITHUB_REPOSITORY','GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','RUNNER_OS','RUNNER_ARCH')}}
+            save('provenance.json', data)
+            with zipfile.ZipFile(bundle) as z:
+                infos = z.infolist(); names = [i.filename for i in infos]
+                require(len(names) == len(set(names)), 'Duplicate ZIP entries')
+                require(set(names) in (set(PATCHES), set(PATCHES + [RUNTIME])), 'ZIP must contain exactly two original root patches, optionally the third runtime patch')
+                for i in infos:
+                    mode = i.external_attr >> 16
+                    require(not i.is_dir() and not stat.S_ISLNK(mode) and 0 < i.file_size <= 2_000_000, 'Invalid patch ZIP entry')
+                    (out / i.filename).write_bytes(z.read(i))
+            names = PATCHES + ([RUNTIME] if (out / RUNTIME).exists() else [])
+            data['runtime_patch_present'] = RUNTIME in names
+            data['workflow_sha256'] = sha(ROOT/'.github/workflows/build-unsigned-ipa.yml') if (ROOT/'.github/workflows/build-unsigned-ipa.yml').exists() else None
+            data['verifier_sha256'] = sha(__file__)
+            if not data['runtime_patch_present']:
+                print('::warning::Legacy two-patch bundle: runtime integration patch absent; build success is not runtime readiness.')
+            pinned = ['811b6fd34998cb70bd75c5b3df44c79d2e863de3cd9c0b35bc5a2d42f247bd34', '2c6c6572da68a8a8d8ac5b574ebe24cdeaa843a68c2953f434ce5b1332ced148']
+            for name,digest in zip(PATCHES,pinned):
+                require(sha(out/name) == digest, 'Original patch hash differs: '+name)
+            run('git','cat-file','-e',base+'^{commit}')
+            run('git','merge-base','--is-ancestor',base,'HEAD')
+            # Build canonical prefix trees from the exact base in a disposable index.
+            # No string markers, fuzz, 3-way, reject files, or destructive resets.
+            index = out / 'index'
+            env = dict(os.environ, GIT_INDEX_FILE=str(index))
+            run('git','read-tree',base,env=env)
+            trees = [run('git','write-tree',env=env).decode().strip()]
+            for name in names:
+                p = out / name
+                run('git','apply','--cached','--check',str(p),env=env)
+                run('git','apply','--cached',str(p),env=env)
+                trees.append(run('git','write-tree',env=env).decode().strip())
+                data['patches'].append({'name':name,'sha256':sha(p)})
+            touched = set()
+            for tree in trees[1:]:
+                touched.update(run('git','diff-tree','-r','--no-commit-id','--name-only','-z',trees[0],tree).decode().strip('\0').split('\0'))
+            touched.discard('')
+            require(touched, 'Empty patch stack')
+            allowed = touched | {'dylix-ios-upload-package.zip', '.github/workflows/build-unsigned-ipa.yml'}
+            changed = set(run('git','diff','--name-only','-z',base).decode().strip('\0').split('\0')) - {''}
+            extra = set(run('git','ls-files','--others','--exclude-standard','-z').decode().strip('\0').split('\0')) - {''}
+            data['actual_checkout_tree'] = run('git','rev-parse','HEAD^{tree}').decode().strip()
+            data['unverified_nonpatch_changes'] = sorted((changed | extra) - allowed)
+            if data['unverified_nonpatch_changes']:
+                print('::warning::Preserving non-patch customizations; these are NOT baseline/patch-verified: '+repr(data['unverified_nonpatch_changes']))
+            def matches(tree):
+                entries = {}
+                for row in run('git','ls-tree','-r','-z',tree).split(b'\0'):
+                    if not row: continue
+                    meta, path = row.split(b'\t',1); mode, kind, oid = meta.decode().split()
+                    entries[path.decode()] = (mode, oid)
+                for name in touched:
+                    path = ROOT / name
+                    if name not in entries:
+                        if path.exists() or path.is_symlink(): return False
+                        continue
+                    mode, oid = entries[name]
+                    if mode == '120000':
+                        if not path.is_symlink(): return False
+                        content = os.readlink(path).encode()
+                    else:
+                        if not path.is_file() or path.is_symlink(): return False
+                        if mode not in ('100644','100755'): raise RuntimeError('Unsupported patch file mode')
+                        if bool(path.stat().st_mode & 0o111) != (mode == '100755'): return False
+                        content = path.read_bytes()
+                    actual = hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
+                    if actual != oid: return False
+                return True
+            prefixes = [i for i,t in enumerate(trees) if matches(t)]
+            require(prefixes, 'Source is neither clean baseline nor an exact applied patch prefix; refusing conflict/partial edits')
+            start = max(prefixes)
+            # Already-applied patches may overlap. Reverse the whole applied prefix in
+            # its disposable index, not each earlier patch against the final worktree.
+            run('git','read-tree',trees[start],env=env)
+            for name in reversed(names[:start]):
+                run('git','apply','--cached','--reverse','--check',str(out/name),env=env)
+                run('git','apply','--cached','--reverse',str(out/name),env=env)
+            require(run('git','write-tree',env=env).decode().strip() == trees[0], 'Reverse stack differs from base')
+            for i,name in enumerate(names):
+                data['patches'][i]['action'] = 'reverse-checked-exact-prefix' if i < start else 'applied'
+                if i >= start:
+                    run('git','apply','--check',str(out/name))
+                    run('git','apply',str(out/name))
+            require(matches(trees[-1]), 'Post-apply bytes/modes differ from canonical stack')
+            data['baseline_patch_reference_tree'] = trees[-1]
+            data['reference_tree_scope'] = 'Baseline plus patch stack only; NOT the actual customized checkout/worktree tree'
+            if RUNTIME in names:
+                prompt = (ROOT/'Agent/Chat/AIChatViewModel+SystemPrompt.swift').read_text()
+                checks = {'fragment_in_prompt': '+ nativeProjectRoutingFragment' in prompt,
+                          'objc_catalog_injection': 'TFAIAgentContext.metadata(binding?.projectRoot' in prompt,
+                          'native_build_routing': 'build_project' in prompt and 'read_project_config' in prompt,
+                          'native_skill_routing': 'agent_skill_read' in prompt}
+                require(all(checks.values()), 'Runtime source integration sanity failed: '+repr(checks))
+                data['runtime_source_sanity'] = {'checks':checks, 'scope':'Lexical source sanity only; no Swift typecheck or runtime assertion'}
+            data['source_files'] = {n: sha(ROOT/n) for n in sorted(touched) if (ROOT/n).is_file()}
+            data['verification'] = 'Exact touched-file baseline/prefix + ordered patch bytes; NOT whole-checkout or runtime verification'
+            save('provenance.json', data)
+            (AUDIT/'source.diff').write_bytes(run('git','diff','--binary',base,'--',*sorted(touched)))
+            save('canonical-trees.json', trees)
+            print('Canonical patch stack verified; runtime patch present:', data['runtime_patch_present'])
 
-      - name: Unpack uploaded patch bundle
-        run: |
-          set -euo pipefail
-          bundle="dylix-ios-upload-package.zip"
-          if [ ! -f "$bundle" ]; then
-            echo "ERROR: $bundle is missing from the repository root. Upload the ZIP package and commit it."
-            exit 1
-          fi
-          patch_dir="$RUNNER_TEMP/dylix-patches"
-          mkdir -p "$patch_dir"
-          python3 - "$bundle" "$patch_dir" <<'PY'
-          import pathlib, sys, zipfile
-          archive = pathlib.Path(sys.argv[1])
-          destination = pathlib.Path(sys.argv[2])
-          expected = {
-              "dylix-ios-fix-all-v2.patch",
-              "dylix-ios-project-edit-authorization.patch",
-          }
-          with zipfile.ZipFile(archive) as zf:
-              infos = zf.infolist()
-              names = [item.filename for item in infos]
-              if len(names) != len(set(names)) or set(names) != expected:
-                  raise SystemExit(
-                      "ERROR: ZIP must contain exactly these two root-level files: "
-                      + ", ".join(sorted(expected))
-                  )
-              for item in infos:
-                  if item.is_dir() or item.file_size > 1_000_000:
-                      raise SystemExit(f"ERROR: unexpected ZIP entry: {item.filename}")
-                  (destination / item.filename).write_bytes(zf.read(item))
-          print("Patch ZIP contents and paths verified.")
-          PY
+        def verify_resources(app):
+            expected = {}
+            for name in ('SDK.zip','SDKResource.plist','SDK26Resource.plist'):
+                expected[name] = ROOT/'build/sdk-bundle'/name
+            expected['alpine-rootfs-3.21.0.zip'] = ROOT/'Resources/alpine-rootfs-3.21.0.zip'
+            for p in (ROOT/'DylixResources/AgentSkills').rglob('*'):
+                if p.is_file(): expected['AgentSkills/'+p.relative_to(ROOT/'DylixResources/AgentSkills').as_posix()] = p
+            require(sum(n.endswith('/SKILL.md') for n in expected) >= 11, 'Expected at least 11 source skill definitions')
+            hashes = {}
+            for rel, src in expected.items():
+                dest = app/rel
+                require(src.is_file() and src.stat().st_size > 0, 'Missing generated/source resource '+str(src))
+                require(dest.is_file() and sha(dest) == sha(src), 'Missing or different built resource '+rel)
+                hashes[rel] = sha(dest)
+            manifest = plistlib.loads((app/'SDKResource.plist').read_bytes())
+            require(manifest.get('version') == '16.4' and manifest.get('sha256') == hashes['SDK.zip'], 'SDK manifest/hash mismatch')
+            with zipfile.ZipFile(app/'SDK.zip') as z:
+                require(z.testzip() is None, 'SDK ZIP CRC failure')
+                require('usr/include/stdio.h' in z.namelist(), 'SDK stdio.h absent')
+                require(str(plistlib.loads(z.read('SDKSettings.plist')).get('Version')) == '16.4', 'SDK embedded version mismatch')
+            with zipfile.ZipFile(app/'alpine-rootfs-3.21.0.zip') as z:
+                require(z.testzip() is None and len(z.namelist()) > 10, 'Invalid/empty rootfs ZIP')
+            return hashes
 
-      - name: Apply v2 source fixes safely
-        run: |
-          set -euo pipefail
-          patch="$RUNNER_TEMP/dylix-patches/dylix-ios-fix-all-v2.patch"
-          v2_complete() {
-            grep -Fq 'savePlansAndProposals' DylixAI/ObjC/Tools/TFAIToolbox.m \
-              && grep -Fq '批准记录不属于当前项目或会话' DylixAI/ObjC/Tools/TFAIToolbox.m \
-              && ! grep -Fq 'savedPlansP' DylixAI/ObjC/Tools/TFAIToolbox.m \
-              && grep -Fq 'func makeBackend(sessionID: String)' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'backend.selectedBinaryInputsProvider =' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'backend.selectedClassDumpInputsProvider =' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'backend.selectedClassDumpJobsProvider =' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'removeState(for: id)' Agent/Chat/ChatStore+SessionDeletion.swift \
-              && grep -Fq 'fillDynamicAvailability' Agent/Dylix/DylixToolDefinitions.swift \
-              && grep -Fq 'DylixResources/AgentSkills' Dylix.xcodeproj/project.pbxproj \
-              && grep -Fq 'AgentSkills in Resources' Dylix.xcodeproj/project.pbxproj \
-              && test "$(grep -F -c 'let result: [AnyHashable: Any]?' Agent/Dylix/DylixObjCToolBackend.swift || true)" -ge 4 \
-              && grep -Fq 'let isEffective = effective?.id == persona.id' Views/Settings/DylixPersonaListView.swift \
-              && grep -Fq 'let pinTitle = persona.pinned' Views/Settings/DylixPersonaListView.swift \
-              && grep -Fq 'private func personaRow(for persona: DylixPersona)' Views/Settings/DylixPersonaListView.swift \
-              && grep -Fq "find_program('ld.lld'" Vendor/iSH/vdso/arm64/meson.build
-          }
-          if v2_complete; then
-            echo "All required v2 source markers are present; skipping v2 patch."
-          elif git apply --check "$patch"; then
-            git apply "$patch"
-            if ! v2_complete; then
-              echo "ERROR: v2 patch ran, but required post-apply markers are missing."
-              exit 1
-            fi
-            echo "v2 patch applied and verified."
-          else
-            echo "ERROR: v2 patch is incomplete or conflicts with this fork. No force-apply attempted."
-            exit 1
-          fi
+        def verify_compilers(app):
+            evidence = {}
+            for name in ('libLLVM','clang','lld','perl'):
+                rel = 'Frameworks/'+name+'.framework/'+name
+                binary = app/rel
+                require(binary.is_file() and binary.stat().st_size > 0, 'Missing/empty native compiler framework '+rel)
+                with binary.open('rb') as f: magic = f.read(4)
+                require(magic in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca', b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca'), 'Not a Mach-O compiler binary '+rel)
+                architectures = run('xcrun','lipo','-archs',str(binary)).decode().strip()
+                require('arm64' in architectures.split(), 'Compiler framework lacks arm64: '+rel)
+                loads = run('otool','-L',str(binary)).decode(errors='replace')
+                evidence[rel] = {'sha256':sha(binary),'bytes':binary.stat().st_size,'architectures':architectures,'otool_L':loads}
+            save('compiler-frameworks.json', evidence)
+            return evidence
 
-      - name: Apply integrated project-edit authorization patch safely
-        run: |
-          set -euo pipefail
-          patch="$RUNNER_TEMP/dylix-patches/dylix-ios-project-edit-authorization.patch"
-          authorization_complete() {
-            grep -Fq 'backend.availableToolNamesProvider = { tools.map(\.name) }' Agent/Chat/AIChatViewModel+ConcurrentTools.swift \
-              && grep -Fq 'grantSessionID = ""' Agent/Dylix/DylixObjCToolBackend.swift \
-              && grep -Fq 'authorizationContext == "project-edit"' Agent/Dylix/DylixObjCToolBackend.swift \
-              && grep -Fq 'private static let scope = "project-edit-build.v1"' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'DylixProjectAuthorizationStore' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'isProjectEditTool' Agent/Dylix/DylixToolRouter.swift \
-              && grep -Fq 'ProjectEditPreset(preset)' DylixAI/ObjC/Core/AIPolicy.m \
-              && grep -Fq 'static BOOL ReadTool(NSString *name){return [@[' DylixAI/ObjC/Core/AIPolicy.m \
-              && grep -Fq 'static BOOL FullPreset(NSString *preset){return [@[' DylixAI/ObjC/Core/AIPolicy.m \
-              && grep -Fq 'static BOOL KnownTool(NSString *name){return ReadTool(name)||[@[' DylixAI/ObjC/Core/AIPolicy.m \
-              && ! grep -Fq '].containsObject(' DylixAI/ObjC/Core/AIPolicy.m \
-              && grep -Fq 'projectAuthorizationRevision' Views/Chat/AIChatView/AIChatView.swift \
-              && grep -Fq 'func toggleProjectEditAuthorization()' Views/Chat/AIChatView/AIChatView+TrailingMenu.swift \
-              && grep -Fq 'projectAuthorizationAvailable' Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift \
-              && grep -Fq 'return TFAIWriteJSON(payload' DylixAI/ObjC/Tools/TFAIToolbox.m \
-              && grep -Fq '本机无法保存工具预览' DylixAI/ObjC/Tools/TFAIToolbox.m \
-              && grep -Fq 'try policy.configurePreset("project_edit", paths: [],' Agent/Dylix/DylixSessionBinding.swift \
-              && ! grep -Fq 'error: &error' Agent/Dylix/DylixSessionBinding.swift \
-              && grep -Fq 'var isReadOnly: Bool { remoteDeviceId != nil }' Views/Chat/AIChatView/AIChatView.swift
-          }
-          if authorization_complete; then
-            echo "Integrated authorization and v2 follow-up markers are present; skipping patch."
-          elif git apply --check "$patch"; then
-            git apply "$patch"
-            if ! authorization_complete; then
-              echo "ERROR: authorization patch ran, but required post-apply markers are missing."
-              exit 1
-            fi
-            echo "Integrated project-edit authorization patch applied and verified."
-          else
-            echo "ERROR: authorization patch is incomplete or conflicts with this fork's v2 source. No force-apply attempted."
-            exit 1
-          fi
+        def package():
+            data = load()
+            for name,digest in data['source_files'].items():
+                require((ROOT/name).is_file() and sha(ROOT/name) == digest, 'Patched source changed during generation/build: '+name)
+            data['build_evidence_sha256'] = {p.name:sha(p) for p in AUDIT.iterdir() if p.is_file() and p.name in ('generated-inputs.json','tool-versions.txt','build-tools.txt','sdk-source-commit.txt')}
+            products = ROOT/'build/DerivedData/Build/Products/Release-iphoneos'
+            apps = list(products.glob('*.app'))
+            require(len(apps) == 1, 'Expected exactly one main .app, not a first-match app')
+            app = apps[0]
+            info = plistlib.loads((app/'Info.plist').read_bytes())
+            executable = info.get('CFBundleExecutable','')
+            require(executable and '/' not in executable and (app/executable).is_file(), 'Missing app executable')
+            require(info.get('CFBundlePackageType') == 'APPL', 'Not an app bundle')
+            arch = run('xcrun','lipo','-archs',str(app/executable)).decode().strip()
+            require('arm64' in arch.split(), 'Main executable is not arm64')
+            signed = subprocess.run(['codesign','-d',str(app)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            (AUDIT/'main-signature.txt').write_bytes(signed.stdout+signed.stderr)
+            require(signed.returncode != 0 and not (app/'_CodeSignature').exists() and not (app/'embedded.mobileprovision').exists(), 'Main app unexpectedly signed/provisioned')
+            (AUDIT/'main-load-commands.txt').write_bytes(run('otool','-L',str(app/executable)))
+            data['built_resources'] = verify_resources(app)
+            data['compiler_frameworks'] = verify_compilers(app)
+            data['app'] = {'name':app.name, 'bundle_id':info.get('CFBundleIdentifier'), 'version':info.get('CFBundleShortVersionString'), 'architectures':arch, 'executable_sha256':sha(app/executable)}
+            # This is an unsigned app: add provenance before packaging, never re-sign.
+            (app/'DylixBuildProvenance.json').write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
+            save('provenance.json',data)
+            staging = P(tempfile.mkdtemp(prefix='dylix-ipa-'))
+            payload = staging/'Payload'; payload.mkdir()
+            run('ditto',str(app),str(payload/app.name))
+            ipa = ROOT/'Dylix-unsigned.ipa'
+            if ipa.exists(): ipa.unlink()
+            subprocess.run(['zip','-qry','-y',str(ipa),'Payload'],cwd=staging,check=True)
+            prefix = 'Payload/'+app.name+'/'
+            with zipfile.ZipFile(ipa) as z:
+                require(z.testzip() is None, 'IPA CRC failure')
+                require(len(z.namelist()) == len(set(z.namelist())), 'Duplicate IPA paths')
+                roots = {n.split('/')[1] for n in z.namelist() if n.startswith('Payload/') and len(n.split('/')) > 1 and n.split('/')[1]}
+                require(roots == {app.name}, 'Unexpected IPA payload')
+                for name, digest in data['built_resources'].items():
+                    require(hashlib.sha256(z.read(prefix+name)).hexdigest() == digest, 'IPA resource mismatch '+name)
+                for name, evidence in data['compiler_frameworks'].items():
+                    require(hashlib.sha256(z.read(prefix+name)).hexdigest() == evidence['sha256'], 'IPA compiler framework mismatch '+name)
+                require(z.read(prefix+'DylixBuildProvenance.json') == (app/'DylixBuildProvenance.json').read_bytes(), 'IPA provenance mismatch')
+                require(hashlib.sha256(z.read(prefix+executable)).hexdigest() == data['app']['executable_sha256'], 'IPA executable mismatch')
+            save('built-artifact.json', {'ipa_sha256':sha(ipa),'ipa_bytes':ipa.stat().st_size,'provenance_sha256':sha(app/'DylixBuildProvenance.json'),'signing_performed':False,'runtime_verified':False})
+            shutil.rmtree(staging)
+            print('Unsigned IPA resources and provenance verified. No device/runtime test performed.')
 
-      - name: Show Xcode version
-        run: xcodebuild -version
-
-      - name: Install build tools
-        # llvm is for the VDSO cross-compiler (clang); lld is for DYLIX_LLD:
-        # build_ish.py needs LLVM's ld.lld (the guest ELF linker) to
-        # cross-compile libish. Homebrew split LLD out of the llvm formula,
-        # so `brew install llvm` alone does NOT provide ld.lld any more —
-        # the separate `lld` formula is required. Without a real ld.lld,
-        # cpu-offsets.h is never generated and the Xcode build fails with
-        # "'cpu-offsets.h' file not found".
-        run: brew install meson ninja libarchive zip llvm lld
-
-      - name: Install Rust (for the classdump static lib)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          # aarch64-apple-ios-sim is needed too: the classdump step builds
-          # the simulator lib as well, and without this target it fails
-          # with "can't find crate for `std`".
-          targets: aarch64-apple-ios, x86_64-apple-ios, aarch64-apple-darwin, aarch64-apple-ios-sim
-
-      # Fix K: fetch the iOS 16.4 SDK. It is gitignored and NOT in the repo,
-      # so 08-sdk.sh cannot run without it and the Xcode build later fails
-      # on the missing SDK.zip. Source: xybp888/iOS-SDKs (theos/sdks has no
-      # 16.4). Sparse checkout keeps the download to just this one SDK.
-      - name: Install iOS 16.4 SDK
-        run: |
-          set -euo pipefail
-          rm -rf /tmp/ios-sdks
-          git clone --filter=blob:none --sparse --depth 1 https://github.com/xybp888/iOS-SDKs /tmp/ios-sdks
-          cd /tmp/ios-sdks
-          git sparse-checkout set iPhoneOS16.4.sdk
-          test -f iPhoneOS16.4.sdk/SDKSettings.plist
-          test -f iPhoneOS16.4.sdk/usr/include/stdio.h
-          SDK_VERSION=$(python3 -c "import plistlib; print(plistlib.load(open('iPhoneOS16.4.sdk/SDKSettings.plist','rb')).get('Version'))")
-          echo "SDK Version: $SDK_VERSION"
-          test "$SDK_VERSION" = "16.4"
-          mkdir -p "$GITHUB_WORKSPACE/DylixResources"
-          rm -rf "$GITHUB_WORKSPACE/DylixResources/SDK"
-          mv iPhoneOS16.4.sdk "$GITHUB_WORKSPACE/DylixResources/SDK"
-          echo "Installed DylixResources/SDK (Version 16.4)."
-
-      # Fix L: the vendored toolchain xcframeworks do not match
-      # dependencies.lock.json (notably ios_system), and fetch_toolchain.py
-      # refuses to overwrite them. Remove them so step 1 installs fresh
-      # ones from the toolchain tar it downloads.
-      - name: Remove stale toolchain xcframeworks
-        run: |
-          rm -rf Vendor/clang.xcframework Vendor/ios_system.xcframework Vendor/libLLVM.xcframework Vendor/lld.xcframework Vendor/perl.xcframework
-          echo "Removed vendored toolchain xcframeworks; step 1 will reinstall them from the tar."
-
-      # Runs MAC-GENERATED.md steps 1-4 and 6-8 (toolchain, rootfs,
-      # iSH headers, iSH libs, classdump, libgit2, SDK bundle).
-      # The FFmpeg/Rclone xcframeworks are already vendored in this repo
-      # (Vendor/FFmpeg/), so no FFmpeg build step is needed here.
-      # NOTE: no `|| true` here on purpose. generate-all.sh exits non-zero
-      # when a step fails; swallowing that only delays the failure to the
-      # Xcode build, where it shows up as a confusing missing-file error
-      # (e.g. SDK.zip). Fail fast at the step that actually failed.
-      - name: Generate Mac-side artifacts
-        # DYLIX_LLD must point at a REAL ld.lld. Homebrew split LLD out of
-        # llvm, so resolve it from the separate `lld` formula at run time
-        # (falling back to the llvm path on older Homebrew). Pointing it at
-        # a path that does not exist leaves a dangling symlink, meson
-        # reports "Program ld.lld found: NO", and the VDSO build fails.
-        run: |
-          if [ -x "$(brew --prefix lld)/bin/ld.lld" ]; then
-            export DYLIX_LLD="$(brew --prefix lld)/bin/ld.lld"
-          else
-            export DYLIX_LLD="$(brew --prefix llvm)/bin/ld.lld"
-          fi
-          echo "DYLIX_LLD=$DYLIX_LLD"
-          ls -la "$DYLIX_LLD"
-          ./scripts/mac/generate-all.sh
-
-      # Fix K (verification): confirm the SDK bundle the Xcode build is
-      # about to copy into the app actually exists and is complete, so a
-      # missing SDK.zip is caught here with a clear message, not later as
-      # an Xcode resource-copy error.
-      - name: Verify required SDK resources
-        run: |
-          set -euo pipefail
-          test -f build/sdk-bundle/SDK.zip
-          test -f build/sdk-bundle/SDKResource.plist
-          test -f build/sdk-bundle/SDK26Resource.plist
-          python3 - <<'PY'
-          import zipfile
-          path = "build/sdk-bundle/SDK.zip"
-          with zipfile.ZipFile(path) as z:
-              names = set(z.namelist())
-              assert "SDKSettings.plist" in names, "SDK.zip missing SDKSettings.plist"
-              assert "usr/include/stdio.h" in names, "SDK.zip missing usr/include/stdio.h"
-          print("SDK resources verified.")
-          PY
-
-      - name: Check FFmpeg/Rclone presence
-        run: |
-          echo "Vendor/FFmpeg contents:"
-          ls -la Vendor/FFmpeg/ || true
-          if [ -d Vendor/FFmpeg/FFmpeg.xcframework ]; then
-            echo "FFmpeg.xcframework present (vendored, no build needed)."
-          else
-            echo "WARNING: FFmpeg.xcframework is MISSING from Vendor/FFmpeg/. The link step below will likely fail."
-          fi
-
-      - name: Fix xcframeworks missing dSYMs
-        run: |
-          python3 - <<'EOF'
-          import plistlib, pathlib
-          for plist_path in pathlib.Path("Vendor").glob("*.xcframework/Info.plist"):
-              with open(plist_path, "rb") as f:
-                  data = plistlib.load(f)
-              changed = False
-              for lib in data.get("AvailableLibraries", []):
-                  if "DebugSymbolsPath" in lib:
-                      del lib["DebugSymbolsPath"]
-                      changed = True
-              if changed:
-                  with open(plist_path, "wb") as f:
-                      plistlib.dump(data, f)
-                  print(f"Removed DebugSymbolsPath from {plist_path}")
-              else:
-                  print(f"No DebugSymbolsPath in {plist_path}")
-          EOF
-
-      - name: Build unsigned .app
-        run: |
-          xcodebuild -project Dylix.xcodeproj -scheme Dylix \
-            -destination 'generic/platform=iOS' \
-            -configuration Release \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath build/DerivedData
-
-      - name: Package .ipa
-        run: |
-          APP=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
-          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
-            echo "ERROR: no .app was built; refusing to package an empty IPA."
-            exit 1
-          fi
-          echo "Built app: $APP"
-          mkdir -p Payload
-          cp -R "$APP" Payload/
-          zip -r Dylix-unsigned.ipa Payload
-
-      - name: Verify bundled AgentSkills in IPA
-        run: |
-          python3 - <<'PY'
-          import zipfile
-          required = [
-              "arm64-disassembly", "crash-triage", "deb-packaging",
-              "flex-hook-evidence", "ghidra-decompilation", "hook-template",
-              "linux-agent-workflow", "macho-analysis", "obfuscation-triage",
-              "theos-logos", "tool-routing",
-          ]
-          with zipfile.ZipFile("Dylix-unsigned.ipa") as ipa:
-              names = ipa.namelist()
-          missing = [skill for skill in required if not any(
-              name.endswith(f"/AgentSkills/{skill}/SKILL.md") for name in names
-          )]
-          if missing:
-              raise SystemExit("IPA is missing AgentSkills: " + ", ".join(missing))
-          print(f"Verified {len(required)} bundled AgentSkills.")
-          PY
-
-      - name: Upload IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: Dylix-unsigned-ipa
-          path: Dylix-unsigned.ipa
-          if-no-files-found: error
+        if __name__ == '__main__':
+            try:
+                if sys.argv[1] == 'patch': patch(sys.argv[2])
+                elif sys.argv[1] == 'package': package()
+                else: raise RuntimeError('Unknown command')
+            except Exception as e:
+                save('failure.json', {'phase':sys.argv[1] if len(sys.argv)>1 else 'unknown','error':str(e)})
+                raise
+        PY
+        cp "$RUNNER_TEMP/dylix-audit-helper.py" "$DYLIX_AUDIT/verifier.py"
+        cp .github/workflows/build-unsigned-ipa.yml "$DYLIX_AUDIT/workflow.yml"
+        python3 "$RUNNER_TEMP/dylix-audit-helper.py" patch a6c2189d937b0eaa7b7c7b8b62f152c666b1f0f2 2>&1 | tee "$DYLIX_AUDIT/patch.log"
+    - name: Show Xcode version
+      run: '{ xcodebuild -version; sw_vers; uname -m; } 2>&1 | tee "$DYLIX_AUDIT/tool-versions.txt"'
+    - name: Install build tools
+      run: brew install meson ninja libarchive zip llvm lld
+    - name: Install Rust (for the classdump static lib)
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-apple-ios, x86_64-apple-ios, aarch64-apple-darwin, aarch64-apple-ios-sim
+    - name: Install iOS 16.4 SDK
+      run: |
+        set -euo pipefail
+        rm -rf /tmp/ios-sdks
+        git clone --filter=blob:none --sparse --depth 1 https://github.com/xybp888/iOS-SDKs /tmp/ios-sdks
+        cd /tmp/ios-sdks
+        git rev-parse HEAD > "$DYLIX_AUDIT/sdk-source-commit.txt"
+        git sparse-checkout set iPhoneOS16.4.sdk
+        test -f iPhoneOS16.4.sdk/SDKSettings.plist
+        test -f iPhoneOS16.4.sdk/usr/include/stdio.h
+        SDK_VERSION=$(python3 -c "import plistlib; print(plistlib.load(open('iPhoneOS16.4.sdk/SDKSettings.plist','rb')).get('Version'))")
+        echo "SDK Version: $SDK_VERSION"
+        test "$SDK_VERSION" = "16.4"
+        mkdir -p "$GITHUB_WORKSPACE/DylixResources"
+        rm -rf "$GITHUB_WORKSPACE/DylixResources/SDK"
+        mv iPhoneOS16.4.sdk "$GITHUB_WORKSPACE/DylixResources/SDK"
+        echo "Installed DylixResources/SDK (Version 16.4)."
+    - name: Remove stale toolchain xcframeworks
+      run: |
+        rm -rf Vendor/clang.xcframework Vendor/ios_system.xcframework Vendor/libLLVM.xcframework Vendor/lld.xcframework Vendor/perl.xcframework
+        echo "Removed vendored toolchain xcframeworks; step 1 will reinstall them from the tar."
+    - name: Generate Mac-side artifacts
+      run: |
+        set -euo pipefail
+        if [ -x "$(brew --prefix lld)/bin/ld.lld" ]; then
+          export DYLIX_LLD="$(brew --prefix lld)/bin/ld.lld"
+        else
+          export DYLIX_LLD="$(brew --prefix llvm)/bin/ld.lld"
+        fi
+        echo "DYLIX_LLD=$DYLIX_LLD"
+        ls -la "$DYLIX_LLD"
+        test -x "$DYLIX_LLD"
+        ./scripts/mac/generate-all.sh 2>&1 | tee "$DYLIX_AUDIT/generate.log"
+    - name: Verify required SDK resources
+      run: |
+        set -euo pipefail
+        test -f build/sdk-bundle/SDK.zip
+        test -f build/sdk-bundle/SDKResource.plist
+        test -f build/sdk-bundle/SDK26Resource.plist
+        python3 - <<'PY'
+        import zipfile
+        path = "build/sdk-bundle/SDK.zip"
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            assert "SDKSettings.plist" in names, "SDK.zip missing SDKSettings.plist"
+            assert "usr/include/stdio.h" in names, "SDK.zip missing usr/include/stdio.h"
+        print("SDK resources verified.")
+        PY
+    - name: Check FFmpeg/Rclone presence
+      run: |
+        set -euo pipefail
+        for lib in FFmpeg Rclone libavcodec libavfilter libavformat libavutil libswresample libswscale; do
+          test -f "Vendor/FFmpeg/$lib.xcframework/Info.plist"
+        done
+    - name: Fix xcframeworks missing dSYMs
+      run: |
+        python3 - <<'EOF'
+        import plistlib, pathlib
+        for plist_path in pathlib.Path("Vendor").glob("*.xcframework/Info.plist"):
+            with open(plist_path, "rb") as f:
+                data = plistlib.load(f)
+            changed = False
+            for lib in data.get("AvailableLibraries", []):
+                if "DebugSymbolsPath" in lib:
+                    del lib["DebugSymbolsPath"]
+                    changed = True
+            if changed:
+                with open(plist_path, "wb") as f:
+                    plistlib.dump(data, f)
+                print(f"Removed DebugSymbolsPath from {plist_path}")
+            else:
+                print(f"No DebugSymbolsPath in {plist_path}")
+        EOF
+    - name: Record generated inputs and build unsigned app
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import hashlib, json, os, pathlib, subprocess
+        out = pathlib.Path(os.environ['DYLIX_AUDIT'])
+        paths = [pathlib.Path('scripts/dependencies.lock.json')]
+        paths += list(pathlib.Path('build/sdk-bundle').glob('*'))
+        paths += [pathlib.Path('Resources/alpine-rootfs-3.21.0.zip')]
+        def digest(p):
+            h=hashlib.sha256()
+            with p.open('rb') as f:
+                for b in iter(lambda:f.read(1048576),b''): h.update(b)
+            return h.hexdigest()
+        provenance=json.loads((out/'provenance.json').read_text())
+        for name,expected in provenance['source_files'].items():
+            if not pathlib.Path(name).is_file() or digest(pathlib.Path(name)) != expected:
+                raise SystemExit('Patched source changed during generation: '+name)
+        (out/'generated-inputs.json').write_text(json.dumps({str(p):digest(p) for p in paths if p.is_file()},indent=2))
+        (out/'generated.diff').write_bytes(subprocess.check_output(['git','diff','--stat']))
+        PY
+        { brew list --versions; rustc -Vv; cargo -V; xcrun --sdk iphoneos --show-sdk-version; } > "$DYLIX_AUDIT/build-tools.txt" 2>&1
+        xcodebuild -project Dylix.xcodeproj -scheme Dylix \
+          -destination 'generic/platform=iOS' -configuration Release \
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+          -derivedDataPath build/DerivedData -resultBundlePath "$DYLIX_AUDIT/Build.xcresult" \
+          2>&1 | tee "$DYLIX_AUDIT/xcodebuild.log"
+    - name: Verify built resources and package unsigned IPA
+      run: python3 "$RUNNER_TEMP/dylix-audit-helper.py" package 2>&1 | tee "$DYLIX_AUDIT/package.log"
+    - name: Upload verified unsigned IPA
+      uses: actions/upload-artifact@v4
+      with:
+        name: Dylix-unsigned-ipa
+        path: |-
+          Dylix-unsigned.ipa
+          ${{ env.DYLIX_AUDIT }}/built-artifact.json
+          ${{ env.DYLIX_AUDIT }}/provenance.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Upload audit evidence even on failure
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: Dylix-build-audit-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ env.DYLIX_AUDIT }}
+        if-no-files-found: warn
+        retention-days: 14
